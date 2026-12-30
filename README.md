@@ -183,15 +183,37 @@ Helm strong-main cost breakdown:
 | 2 | Dependency-wave scheduling | Approved | $0.10909 | 242.1s | 5 teams; integration/test teams branched from merged upstream commits; 39 tests passed. |
 | 3 | Default to one sub-team, failure-based escalation, cheap triage before main | Approved | **$0.05620** | **134.2s** | Main created 1 team; one cheap implement/review round; 23 tests passed. Triage path was not needed. |
 | 4 | Same as run 3, but main agent also on Flash | Approved | **$0.02862** | **107.2s** | Main created 1 team; 22 tests passed; no model escalation used. Cost by role: main $0.0023, planner $0.0090, implementer $0.0111, reviewer $0.0062, triage $0. |
+| 5 | Fast path + placement/quality reviewer gates | Approved | $0.11103 | 240.0s | Main kept full pipeline (`fast_path: false`, diff 22 files/1,015 lines). Placement followed `src/modules/`; README updated; reviewer found 1 issue in round 1 and approved round 2; 24 tests passed. |
 
 Single-agent cheap baseline: one `opencode run` session on
 `deepseek/deepseek-flash`, approved in 50.9s for **$0.01306** with 18/18 tests
 passing and 21 files changed (+728/−5).
 
-The Task 2 bonus round (adding a retrying `WebhookChannel` and
-`notification.failed` audit event) has not been run yet; the triage recovery
-path is implemented and covered indirectly but was not exercised live in these
-runs.
+### Task 2 — incremental WebhookChannel + retry/audit
+
+Task 2 was run on top of the Task 1 branch:
+
+> Add a `WebhookChannel` to the `notifications` module with retry backoff (max 3
+> attempts), and emit a `notification.failed` event into the audit log if all
+> retries fail.
+
+| Metric | Single cheap agent | Helm full pipeline | Helm fast path |
+|---|---:|---:|---:|
+| Total cost | **$0.00689** | $0.02170 | $0.01643 |
+| Wall-clock time | **30.9s** | 77.5s | 59.7s |
+| Planner calls | 0 | 1 | **0** |
+| Reviewer calls | 0 | 1 | 1 (diff exceeded thresholds) |
+| Tests | 20/20 pass | 33/33 pass | 28/28 pass |
+| Diff | 7 files, +212/−7 | 7 files, +498/−3 | 7 files, +281/−9 |
+| Outcome | approved | approved | approved |
+
+The second Helm Task 2 run selected `fast_path: true`, skipped the planner, and
+cut cost from $0.02170 to **$0.01643** and time from 77.5s to **59.7s**. The
+reviewer still ran because the actual diff (7 files / 290 changed lines) exceeded
+the fast-path thresholds (5 files / 250 lines).
+
+The triage recovery path is implemented and covered indirectly but was not
+exercised live in these runs.
 
 ## Run state
 
