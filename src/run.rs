@@ -7,7 +7,7 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -259,7 +259,7 @@ async fn run_loop(
     task: String,
     plan_doc: Option<String>,
 ) -> Result<Outcome> {
-    let (run_dir, run_id) = snapshot(&state, |r| (r.run_dir.clone(), r.run_id.clone())).await;
+    let run_dir = snapshot(&state, |r| r.run_dir.clone()).await;
     let log_dir = run_dir.join("logs");
     fs::create_dir_all(&log_dir)
         .with_context(|| format!("failed to create {}", log_dir.display()))?;
@@ -300,109 +300,19 @@ async fn run_loop(
         });
     }
 
-    // Create all top-level team records first so their paths remain stable, then
-    // run them in parallel, each in its own worktree branched from the base.
-    let root_base = root_ws
-        .head()
-        .context("failed to resolve root workspace HEAD")?;
-    let team_count = main_plan.teams.len();
-    let existing_teams = snapshot(&state, count_teams).await;
-    if existing_teams + team_count > cfg.limits.max_teams as usize {
-        return Ok(Outcome::Frozen {
-            reason: format!(
-                "main agent requested {team_count} top-level sub-teams, exceeding max_teams ({})",
-                cfg.limits.max_teams
-            ),
-        });
-    }
-    update_state(&state, |s| {
-        for (index, team_task) in main_plan.teams.iter().enumerate() {
-            let team_id = format!("{}", index + 1);
-            let worktree = run_dir.join("teams").join(&team_id).join("worktree");
-            // Keep team refs out of the `helm/<run-id>` namespace: git cannot
-            // store both refs/heads/helm/<run-id> and refs/heads/helm/<run-id>/1.
-            let branch = format!("helm-team/{run_id}/{team_id}");
-            s.record.teams.push(TeamRecord::new(
-                team_id,
-                team_task.title.clone(),
-                team_task.task.clone(),
-                0,
-                worktree,
-                branch,
-                root_base.clone(),
-            ));
-        }
-        Ok(())
-    })
+    // Run top-level teams as a dependency-aware DAG in waves: independent teams
+    // run in parallel; dependent teams branch from the merged parent afterwards.
+    let first_frozen = run_sibling_teams(
+        state.clone(),
+        oc.clone(),
+        cfg.clone(),
+        &root_ws,
+        None,
+        &main_plan.teams,
+        "",
+        0,
+    )
     .await?;
-
-    let mut set = JoinSet::new();
-    for index in 0..team_count {
-        set.spawn(run_team(
-            state.clone(),
-            oc.clone(),
-            cfg.clone(),
-            vec![index],
-            0,
-        ));
-    }
-    join_team_set(&state, &mut set).await?;
-
-    // Merge approved top-level teams into the root integration worktree in order.
-    let mut first_frozen: Option<String> = None;
-    for index in 0..team_count {
-        let path = vec![index];
-        let (team_id, team_branch, outcome) = snapshot(&state, |r| {
-            let team = team_at(r, &path);
-            (
-                team.team_id.clone(),
-                team.branch.clone(),
-                team.outcome.clone(),
-            )
-        })
-        .await;
-
-        match outcome {
-            Some(Outcome::Approved) => {
-                let message = format!("helm: merge sub-team {team_id}");
-                if let Err(err) = root_ws.merge_branch(&team_branch, &message) {
-                    let reason = format!("merge into root workspace failed: {err:#}");
-                    finish_team(
-                        &state,
-                        &path,
-                        Outcome::Frozen {
-                            reason: reason.clone(),
-                        },
-                        &oc,
-                    )
-                    .await?;
-                    if first_frozen.is_none() {
-                        first_frozen = Some(reason);
-                    }
-                }
-            }
-            Some(Outcome::Frozen { reason }) => {
-                if first_frozen.is_none() {
-                    first_frozen = Some(reason);
-                }
-            }
-            None => {
-                let reason = format!("sub-team {team_id} ended without an outcome");
-                finish_team(
-                    &state,
-                    &path,
-                    Outcome::Frozen {
-                        reason: reason.clone(),
-                    },
-                    &oc,
-                )
-                .await?;
-                if first_frozen.is_none() {
-                    first_frozen = Some(reason);
-                }
-            }
-        }
-    }
 
     let reports = snapshot(&state, collect_freeze_reports).await;
     if reports.is_empty() && first_frozen.is_none() {
@@ -465,17 +375,18 @@ async fn run_team_inner(
     path: Vec<usize>,
     depth: u32,
 ) -> Result<Outcome> {
-    let (repo, run_id, root_task, team_id, team_task, worktree, branch, base_commit) =
+    let (repo, root_task, team_id, team_task, worktree, branch, base_commit) =
         snapshot(&state, |r| {
             let team = team_at(r, &path);
             (
                 r.repo.clone(),
-                r.run_id.clone(),
                 r.task.clone(),
                 team.team_id.clone(),
                 TeamTask {
+                    id: team.team_id.clone(),
                     title: team.title.clone(),
                     task: team.task.clone(),
+                    depends_on: Vec::new(),
                 },
                 team.worktree.clone(),
                 team.branch.clone(),
@@ -544,120 +455,24 @@ async fn run_team_inner(
     let should_delegate =
         plan.use_subteams && !plan.subtasks.is_empty() && depth < cfg.limits.max_depth;
     if should_delegate {
-        let parent_base = team_ws
-            .head()
-            .with_context(|| format!("failed to resolve HEAD for team {team_id}"))?;
-        let child_count = plan.subtasks.len();
-        let parent_id = team_id.clone();
-        let run_dir = snapshot(&state, |r| r.run_dir.clone()).await;
-        let existing_teams = snapshot(&state, count_teams).await;
-        if existing_teams + child_count > cfg.limits.max_teams as usize {
-            let reason = format!(
-                "planner requested {child_count} sub-sub-teams for {parent_id}, exceeding max_teams ({})",
-                cfg.limits.max_teams
-            );
-            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
-        }
-        update_state(&state, |s| {
-            for (index, subtask) in plan.subtasks.iter().enumerate() {
-                let child_id = format!("{parent_id}.{}", index + 1);
-                let worktree = run_dir.join("teams").join(&child_id).join("worktree");
-                let branch = format!("helm-team/{run_id}/{child_id}");
-                team_mut(&mut s.record, &path)
-                    .children
-                    .push(TeamRecord::new(
-                        child_id,
-                        subtask.title.clone(),
-                        subtask.task.clone(),
-                        depth + 1,
-                        worktree,
-                        branch,
-                        parent_base.clone(),
-                    ));
-            }
-            Ok(())
-        })
-        .await?;
-
-        let mut set = JoinSet::new();
-        for index in 0..child_count {
-            let mut child_path = path.clone();
-            child_path.push(index);
-            set.spawn(run_team(
-                state.clone(),
-                oc.clone(),
-                cfg.clone(),
-                child_path,
-                depth + 1,
-            ));
-        }
-        join_team_set(&state, &mut set).await?;
-
-        let mut child_freeze: Option<String> = None;
-        for index in 0..child_count {
-            let mut child_path = path.clone();
-            child_path.push(index);
-            let (child_id, child_branch, child_outcome) = snapshot(&state, |r| {
-                let child = team_at(r, &child_path);
-                (
-                    child.team_id.clone(),
-                    child.branch.clone(),
-                    child.outcome.clone(),
-                )
-            })
-            .await;
-
-            match child_outcome {
-                Some(Outcome::Approved) => {
-                    let message = format!("helm: merge sub-team {child_id}");
-                    if let Err(err) = team_ws.merge_branch(&child_branch, &message) {
-                        let reason = format!("merge into parent workspace failed: {err:#}");
-                        finish_team(
-                            &state,
-                            &child_path,
-                            Outcome::Frozen {
-                                reason: reason.clone(),
-                            },
-                            &oc,
-                        )
-                        .await?;
-                        child_freeze =
-                            Some(format!("sub-team {child_id} could not be merged: {reason}"));
-                        break;
-                    }
-                }
-                Some(Outcome::Frozen { reason }) => {
-                    child_freeze = Some(format!("sub-team {child_id} frozen: {reason}"));
-                    break;
-                }
-                None => {
-                    let reason = format!("sub-team {child_id} ended without an outcome");
-                    finish_team(
-                        &state,
-                        &child_path,
-                        Outcome::Frozen {
-                            reason: reason.clone(),
-                        },
-                        &oc,
-                    )
-                    .await?;
-                    child_freeze = Some(reason);
-                    break;
-                }
-            }
-        }
-
-        if let Some(reason) = child_freeze {
+        if let Some(reason) = run_sibling_teams(
+            state.clone(),
+            oc.clone(),
+            cfg.clone(),
+            &team_ws,
+            Some(&path),
+            &plan.subtasks,
+            &format!("{team_id}."),
+            depth + 1,
+        )
+        .await?
+        {
             return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
         }
 
         child_summaries = snapshot(&state, |r| {
-            (0..child_count)
-                .map(|index| {
-                    let mut child_path = path.clone();
-                    child_path.push(index);
-                    team_summary(r, &child_path)
-                })
+            (0..plan.subtasks.len())
+                .map(|index| team_summary(r, &sibling_path(Some(&path), index)))
                 .collect()
         })
         .await;
@@ -712,7 +527,7 @@ async fn run_team_inner(
         }
 
         // Escalate to a stronger implementer model after the configured round.
-        if !implementer_escalated && round >= cfg.limits.escalate_after_round {
+        if !implementer_escalated && round > cfg.limits.escalate_after_round {
             if let Some(model) = cfg.roles.implementer.escalation_model.as_deref() {
                 oc.switch_model(&implementer_session, model)
                     .await
@@ -811,7 +626,7 @@ async fn run_team_inner(
             .await;
         }
 
-        let reviewer_escalation = if round >= cfg.limits.escalate_after_round {
+        let reviewer_escalation = if round > cfg.limits.escalate_after_round {
             cfg.roles.reviewer.escalation_model.as_deref()
         } else {
             None
@@ -898,6 +713,220 @@ async fn run_team_inner(
         cfg.limits.max_rounds
     );
     finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await
+}
+
+fn sibling_path(parent: Option<&[usize]>, index: usize) -> Vec<usize> {
+    let mut path = parent.map(|p| p.to_vec()).unwrap_or_default();
+    path.push(index);
+    path
+}
+
+/// Run a group of sibling teams in dependency waves. Independent teams run in
+/// parallel; after each wave, approved teams are merged into `parent_ws`, and
+/// the next wave branches from the updated parent HEAD so integration teams see
+/// the modules produced upstream.
+#[allow(clippy::too_many_arguments)]
+async fn run_sibling_teams(
+    state: SharedState,
+    oc: Arc<Opencode>,
+    cfg: Arc<Config>,
+    parent_ws: &Workspace,
+    parent_path: Option<&[usize]>,
+    plan_tasks: &[TeamTask],
+    id_prefix: &str,
+    depth: u32,
+) -> Result<Option<String>> {
+    let count = plan_tasks.len();
+    if count == 0 {
+        return Ok(None);
+    }
+
+    let (run_dir, run_id, existing_teams) = snapshot(&state, |r| {
+        (r.run_dir.clone(), r.run_id.clone(), count_teams(r))
+    })
+    .await;
+    if existing_teams + count > cfg.limits.max_teams as usize {
+        return Ok(Some(format!(
+            "requested {count} sub-teams, exceeding max_teams ({})",
+            cfg.limits.max_teams
+        )));
+    }
+
+    // Validate sibling ids and dependencies before creating any worktrees.
+    let mut id_to_index: HashMap<String, usize> = HashMap::new();
+    for (index, task) in plan_tasks.iter().enumerate() {
+        let id = task.id.trim();
+        if id.is_empty() {
+            return Ok(Some(format!("plan task {index} is missing an id")));
+        }
+        if id_to_index.insert(id.to_string(), index).is_some() {
+            return Ok(Some(format!("plan has duplicate team id {id:?}")));
+        }
+    }
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(count);
+    for task in plan_tasks {
+        let own_index = id_to_index[task.id.trim()];
+        let mut task_deps = Vec::new();
+        for dep in &task.depends_on {
+            let Some(&dep_index) = id_to_index.get(dep.trim()) else {
+                return Ok(Some(format!(
+                    "team {:?} depends on unknown team id {:?}",
+                    task.id, dep
+                )));
+            };
+            if dep_index == own_index {
+                return Ok(Some(format!("team {:?} depends on itself", task.id)));
+            }
+            if !task_deps.contains(&dep_index) {
+                task_deps.push(dep_index);
+            }
+        }
+        deps.push(task_deps);
+    }
+
+    // Pre-create records in plan order so paths/indices stay stable; the base
+    // commit is filled in when the team's dependency wave becomes ready.
+    update_state(&state, |s| {
+        for (index, task) in plan_tasks.iter().enumerate() {
+            let team_id = format!("{id_prefix}{}", index + 1);
+            let worktree = run_dir.join("teams").join(&team_id).join("worktree");
+            let branch = format!("helm-team/{run_id}/{team_id}");
+            let record = TeamRecord::new(
+                team_id,
+                task.title.clone(),
+                task.task.clone(),
+                depth,
+                worktree,
+                branch,
+                String::new(),
+            );
+            match parent_path {
+                Some(parent) => team_mut(&mut s.record, parent).children.push(record),
+                None => s.record.teams.push(record),
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
+    let mut done = vec![false; count];
+    let mut completed = 0usize;
+    while completed < count {
+        if let Some(reason) = stop_reason(&state).await {
+            return Ok(Some(reason));
+        }
+        let ready: Vec<usize> = (0..count)
+            .filter(|&i| !done[i] && deps[i].iter().all(|&dep| done[dep]))
+            .collect();
+        if ready.is_empty() {
+            return Ok(Some(
+                "plan dependency cycle detected among sibling sub-teams".to_string(),
+            ));
+        }
+
+        let base = parent_ws
+            .head()
+            .context("failed to resolve parent workspace HEAD")?;
+        update_state(&state, |s| {
+            for &i in &ready {
+                let path = sibling_path(parent_path, i);
+                team_mut(&mut s.record, &path).base_commit = base.clone();
+            }
+            Ok(())
+        })
+        .await?;
+
+        let mut set = JoinSet::new();
+        for &i in &ready {
+            set.spawn(run_team(
+                state.clone(),
+                oc.clone(),
+                cfg.clone(),
+                sibling_path(parent_path, i),
+                depth,
+            ));
+        }
+        join_team_set(&state, &mut set).await?;
+
+        let mut wave_freeze: Option<String> = None;
+        for &i in &ready {
+            let path = sibling_path(parent_path, i);
+            let (team_id, team_branch, outcome) = snapshot(&state, |r| {
+                let team = team_at(r, &path);
+                (
+                    team.team_id.clone(),
+                    team.branch.clone(),
+                    team.outcome.clone(),
+                )
+            })
+            .await;
+
+            match outcome {
+                Some(Outcome::Approved) => {
+                    let message = format!("helm: merge sub-team {team_id}");
+                    if let Err(err) = parent_ws.merge_branch(&team_branch, &message) {
+                        let reason = format!("merge into parent workspace failed: {err:#}");
+                        finish_team(
+                            &state,
+                            &path,
+                            Outcome::Frozen {
+                                reason: reason.clone(),
+                            },
+                            &oc,
+                        )
+                        .await?;
+                        wave_freeze =
+                            Some(format!("sub-team {team_id} could not be merged: {reason}"));
+                        break;
+                    }
+                }
+                Some(Outcome::Frozen { reason }) => {
+                    wave_freeze = Some(format!("sub-team {team_id} frozen: {reason}"));
+                    break;
+                }
+                None => {
+                    let reason = format!("sub-team {team_id} ended without an outcome");
+                    finish_team(
+                        &state,
+                        &path,
+                        Outcome::Frozen {
+                            reason: reason.clone(),
+                        },
+                        &oc,
+                    )
+                    .await?;
+                    wave_freeze = Some(reason);
+                    break;
+                }
+            }
+
+            done[i] = true;
+            completed += 1;
+        }
+
+        if let Some(reason) = wave_freeze {
+            update_state(&state, |s| {
+                for (i, was_done) in done.iter().enumerate() {
+                    if *was_done {
+                        continue;
+                    }
+                    let path = sibling_path(parent_path, i);
+                    let team = team_mut(&mut s.record, &path);
+                    if team.outcome.is_none() {
+                        team.outcome = Some(Outcome::Frozen {
+                            reason: format!("not started after sibling failure: {reason}"),
+                        });
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            request_stop(&state, reason.clone()).await;
+            return Ok(Some(reason));
+        }
+    }
+
+    Ok(None)
 }
 
 async fn join_team_set(state: &SharedState, set: &mut JoinSet<Result<Outcome>>) -> Result<()> {

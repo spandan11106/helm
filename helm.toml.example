@@ -4,7 +4,7 @@ max_depth = 2
 max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
-# From this round onward, use each role's escalation_model when set.
+# Use escalation_model only after this many completed rounds (round N+1 onward).
 escalate_after_round = 2
 
 [roles.main]

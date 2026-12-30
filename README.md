@@ -82,7 +82,7 @@ Cost-reducing behavior built in:
 - parallel turn concurrency limit (`max_parallel_turns`) and total team limit
   (`max_teams`)
 - turn timeouts; interrupts in-flight sibling sessions when a team freezes
-- escalated models only from `escalate_after_round` onward (when configured)
+- escalated models only after `escalate_after_round` completed rounds (when configured)
 - incremental reviewer diffs after round 1, capped findings history, truncated
   check feedback, and compact JSON schemas
 - early freeze on no-progress rounds (no file changes, or identical findings)
@@ -109,10 +109,12 @@ helm run "Implement the attached plan" --plan plan.md
 
 Helm creates a root integration worktree and branch `helm/<run-id>`, starts a
 private `opencode serve` instance for the run, and asks the main agent to split
-the task into sub-teams. Top-level sub-teams run in parallel, each in its own
-worktree and branch `helm-team/<run-id>/<team-id>` under `run_dir/teams/`. Each
-sub-team's planner can optionally delegate further parallel sub-sub-teams, up
-to `limits.max_depth`.
+the task into sub-teams. Top-level sub-teams run in their own worktree and branch
+`helm-team/<run-id>/<team-id>` under `run_dir/teams/`, scheduled in dependency
+waves: independent teams run in parallel, approved teams are merged into the
+parent, and teams that declare `depends_on` sibling ids start afterward from
+the updated merged commit. Each sub-team's planner can optionally delegate
+further dependency-aware parallel sub-sub-teams, up to `limits.max_depth`.
 
 ## Run state
 

@@ -23,8 +23,13 @@ pub struct MainReport {
 /// A unit of work assigned to a sub-team by the main agent or a parent planner.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct TeamTask {
+    /// Unique id among siblings; referenced by other siblings' `depends_on`.
+    pub id: String,
     pub title: String,
     pub task: String,
+    /// Ids of sibling tasks whose changes must be merged before this team starts.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 /// What a sub-team's planner hands back.
@@ -72,7 +77,9 @@ pub fn main_system_prompt() -> Result<String> {
     Ok(format!(
         r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into parallel sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in its own git worktree branched from the run's base. Approved sub-teams are merged back by Helm.
 
-Decide how many sub-teams to use from the scale of the task. Give each team a short title and a self-contained task description. Keep teams focused and avoid overlapping work.
+Decide how many sub-teams to use from the scale of the task. Give each team a short unique `id`, a short title, and a self-contained task description. Keep teams focused and avoid overlapping work.
+
+Dependencies matter: set `depends_on` to the ids of sibling teams whose output must exist first. Independent module teams can run in parallel with empty `depends_on`; an integration/wiring/test team MUST depend on every module team it imports or calls. Helm runs ready teams in parallel, merges approved teams, then starts dependent teams from the updated merged worktree. Respect the repository's documented module layout and conventions when assigning work.
 
 If the user provides a plan document, do NOT redesign or replace it. Split the plan into sub-teams and copy the relevant plan portion, constraints, and acceptance criteria into each TeamTask.task. Each sub-team planner will review its part and fill in any gaps.
 
@@ -101,7 +108,7 @@ pub fn planner_system_prompt() -> Result<String> {
 
 Review the assigned task and, if it contains a portion of a user-provided plan, go through that part and add any missing details or gaps without discarding or contradicting the user's plan. Do not expect the whole plan document here; the main agent gives you only your team's slice. Produce a concrete plan: summary, ordered steps, and key decisions.
 
-Decide whether this team should delegate work to sub-sub-teams. Set `use_subteams` to true ONLY when the work splits cleanly into independent pieces and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks. Otherwise set `use_subteams` to false and leave `subtasks` empty.
+Decide whether this team should delegate work to sub-sub-teams. Set `use_subteams` to true ONLY when the work splits cleanly into independent pieces and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks, each with a unique `id` and `depends_on` listing sibling ids whose changes must be merged first (integration sub-tasks must depend on the module sub-tasks they use). Otherwise set `use_subteams` to false and leave `subtasks` empty. Follow the repository's documented module layout and helper conventions.
 
 Do not edit files. Do not ask questions. You may inspect the repository read-only.
 
@@ -123,6 +130,7 @@ pub fn implementer_system_prompt() -> Result<String> {
 Make focused changes using the tools available to you:
 - Read the relevant code before editing it, and keep changes minimal and consistent with the existing style.
 - Follow the team plan and the completed sub-team summaries you are given.
+- Follow the repository's documented layout and conventions (module directories, storage repositories, shared validation/serialization/logging helpers). Do not create parallel duplicate helpers or restructure other teams' files.
 - Do not ask questions. Do not spawn subagents. Just do the work.
 - Do not commit; the harness handles git.
 
@@ -432,8 +440,10 @@ mod tests {
 
     fn task() -> TeamTask {
         TeamTask {
+            id: "parser".into(),
             title: "Fix parser".into(),
             task: "Fix the parser bug in src/parser.rs".into(),
+            depends_on: vec![],
         }
     }
 
@@ -486,16 +496,18 @@ mod tests {
 
     #[test]
     fn parses_main_and_team_plans() {
-        let main: MainPlan =
-            parse_json(r#"{"summary":"two parts","teams":[{"title":"a","task":"do a"}]}"#)
-                .expect("main plan");
+        let main: MainPlan = parse_json(
+            r#"{"summary":"two parts","teams":[{"id":"a","title":"a","task":"do a","depends_on":[]}]}"#,
+        )
+        .expect("main plan");
         assert_eq!(main.teams.len(), 1);
         let team: TeamPlan = parse_json(
-            r#"{"summary":"s","steps":["x"],"decisions":[],"use_subteams":true,"subtasks":[{"title":"t","task":"d"}]}"#,
+            r#"{"summary":"s","steps":["x"],"decisions":[],"use_subteams":true,"subtasks":[{"id":"t","title":"t","task":"d","depends_on":["a"]}]}"#,
         )
         .expect("team plan");
         assert!(team.use_subteams);
         assert_eq!(team.subtasks[0].title, "t");
+        assert_eq!(team.subtasks[0].depends_on, vec!["a"]);
     }
 
     #[test]
