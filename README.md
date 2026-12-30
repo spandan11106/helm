@@ -135,6 +135,8 @@ same base commit and received the same prompt.
 
 - **Single strong agent:** one `opencode run` session on
   `deepseek/deepseek-v4-pro`.
+- **Single cheap agent:** one `opencode run` session on
+  `deepseek/deepseek-flash`.
 - **Helm (strong main):** main and escalation models on
   `deepseek/deepseek-v4-pro`; planner, implementer, reviewer, and triage on
   `deepseek/deepseek-flash`; `max_rounds = 4`, `max_depth = 2`, escalation
@@ -144,15 +146,15 @@ same base commit and received the same prompt.
 
 ### Final Task 1 result
 
-| Metric | Single strong agent | Helm (strong main) | Helm (cheap main) |
-|---|---:|---:|---:|
-| Total cost | $0.09699 | $0.05620 (−42%) | **$0.02862** (−70%) |
-| Wall-clock time | 204.7s | 134.2s (−35%) | **107.2s** (−48%) |
-| High-tier model spend | 100% | 56.4% (main) | **0%** |
-| Tests | 18/18 pass | 23/23 pass | 22/22 pass |
-| Outcome | approved | approved | approved |
-| Files changed | 19 files, +562/−6 | 18 files, +842/−6 | 18 files, +817/−7 |
-| Docs | README updated | README unchanged | README updated |
+| Metric | Single strong agent | Single cheap agent | Helm (strong main) | Helm (cheap main) |
+|---|---:|---:|---:|---:|
+| Total cost | $0.09699 | **$0.01306** | $0.05620 | $0.02862 |
+| Wall-clock time | 204.7s | **50.9s** | 134.2s | 107.2s |
+| High-tier model spend | 100% | 0% | 56.4% (main) | 0% |
+| Tests | 18/18 pass | 18/18 pass | 23/23 pass | 22/22 pass |
+| Outcome | approved | approved | approved | approved |
+| Files changed | 19 files, +562/−6 | 21 files, +728/−5 | 18 files, +842/−6 | 18 files, +817/−7 |
+| Docs | README updated | README updated | README unchanged | README updated |
 
 Helm strong-main cost breakdown:
 
@@ -172,6 +174,10 @@ Helm strong-main cost breakdown:
 | 2 | Dependency-wave scheduling | Approved | $0.10909 | 242.1s | 5 teams; integration/test teams branched from merged upstream commits; 39 tests passed. |
 | 3 | Default to one sub-team, failure-based escalation, cheap triage before main | Approved | **$0.05620** | **134.2s** | Main created 1 team; one cheap implement/review round; 23 tests passed. Triage path was not needed. |
 | 4 | Same as run 3, but main agent also on Flash | Approved | **$0.02862** | **107.2s** | Main created 1 team; 22 tests passed; no model escalation used. Cost by role: main $0.0023, planner $0.0090, implementer $0.0111, reviewer $0.0062, triage $0. |
+
+Single-agent cheap baseline: one `opencode run` session on
+`deepseek/deepseek-flash`, approved in 50.9s for **$0.01306** with 18/18 tests
+passing and 21 files changed (+728/−5).
 
 The Task 2 bonus round (adding a retrying `WebhookChannel` and
 `notification.failed` audit event) has not been run yet; the triage recovery
