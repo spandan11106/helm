@@ -20,6 +20,14 @@ pub struct MainReport {
     pub next_steps: Vec<String>,
 }
 
+/// What the cheap triage agent hands back after attempting to rescue a frozen team.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct TriageReport {
+    pub summary: String,
+    pub decisions: Vec<String>,
+    pub changed: bool,
+}
+
 /// A unit of work assigned to a sub-team by the main agent or a parent planner.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct TeamTask {
@@ -77,7 +85,7 @@ pub fn main_system_prompt() -> Result<String> {
     Ok(format!(
         r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into parallel sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in its own git worktree branched from the run's base. Approved sub-teams are merged back by Helm.
 
-Decide how many sub-teams to use from the scale of the task. Give each team a short unique `id`, a short title, and a self-contained task description. Keep teams focused and avoid overlapping work.
+Decide how many sub-teams to use. DEFAULT TO EXACTLY ONE sub-team. Create multiple sub-teams ONLY when the task is genuinely too big for a single sub-team (e.g. several large, clearly independent workstreams that would overwhelm one context). Small and medium tasks, including a single feature with several modules, should be ONE team. Never split work just to add parallelism. Give each team a short unique `id`, a short title, and a self-contained task description. Keep teams focused and avoid overlapping work.
 
 Dependencies matter: set `depends_on` to the ids of sibling teams whose output must exist first. Independent module teams can run in parallel with empty `depends_on`; an integration/wiring/test team MUST depend on every module team it imports or calls. Helm runs ready teams in parallel, merges approved teams, then starts dependent teams from the updated merged worktree. Respect the repository's documented module layout and conventions when assigning work.
 
@@ -108,7 +116,7 @@ pub fn planner_system_prompt() -> Result<String> {
 
 Review the assigned task and, if it contains a portion of a user-provided plan, go through that part and add any missing details or gaps without discarding or contradicting the user's plan. Do not expect the whole plan document here; the main agent gives you only your team's slice. Produce a concrete plan: summary, ordered steps, and key decisions.
 
-Decide whether this team should delegate work to sub-sub-teams. Set `use_subteams` to true ONLY when the work splits cleanly into independent pieces and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks, each with a unique `id` and `depends_on` listing sibling ids whose changes must be merged first (integration sub-tasks must depend on the module sub-tasks they use). Otherwise set `use_subteams` to false and leave `subtasks` empty. Follow the repository's documented module layout and helper conventions.
+Decide whether this team should delegate work to sub-sub-teams. DEFAULT TO `use_subteams: false`. Set it to true ONLY when the assigned work is genuinely too big for this single team and splits cleanly into independent pieces, and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks, each with a unique `id` and `depends_on` listing sibling ids whose changes must be merged first (integration sub-tasks must depend on the module sub-tasks they use). Otherwise set `use_subteams` to false and leave `subtasks` empty. Follow the repository's documented module layout and helper conventions.
 
 Do not edit files. Do not ask questions. You may inspect the repository read-only.
 
@@ -165,6 +173,26 @@ When finished, reply with ONLY a JSON object matching this JSON schema (no markd
     ))
 }
 
+/// The cheap triage agent's system prompt. It gets one focused attempt to rescue
+/// a frozen sub-team before the failure is escalated to the main agent.
+pub fn triage_system_prompt() -> Result<String> {
+    let schema = schema_text::<TriageReport>()?;
+    Ok(format!(
+        r#"You are the triage agent in an automated multi-model coding system. A sub-team has frozen and you get ONE cheap recovery attempt before the failure is escalated to the expensive main agent.
+
+Inspect the team's worktree, diagnose why it failed from the provided reason, reviewer findings, and check output, then make the smallest safe fix that addresses the root cause. Do not restructure unrelated files or delete other teams' modules, do not ask questions, and do not commit; the harness commits and re-runs checks/review for you.
+
+Follow the repository's documented module layout and shared helper conventions. If you cannot confidently fix the issue, make no changes and explain why in the summary.
+
+When finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
+
+```json
+{schema}
+```
+"#
+    ))
+}
+
 /// The main agent's user prompt.
 pub fn main_prompt(task: &str, plan_doc: Option<&str>) -> String {
     let plan_section = match plan_doc {
@@ -194,6 +222,50 @@ pub fn main_freeze_prompt(report_markdown: &str) -> String {
 {report_markdown}
 
 The run has stopped. Summarize what happened and suggest next steps. Reply with the MainReport JSON handoff only, nothing else."#
+    )
+}
+
+/// User prompt for the cheap triage attempt on a frozen sub-team.
+pub fn triage_prompt(
+    team_task: &TeamTask,
+    plan: &TeamPlan,
+    reason: &str,
+    findings: &[Finding],
+    checks_output: Option<&str>,
+) -> String {
+    let plan = render_plan(plan);
+    let findings = render_findings(findings);
+    let checks = match checks_output {
+        Some(output) if !output.trim().is_empty() => {
+            format!("```\n{}\n```", output.trim())
+        }
+        _ => "None.".to_string(),
+    };
+    format!(
+        r#"# Frozen sub-team task
+
+**{}**
+
+{}
+
+## Team plan
+
+{plan}
+
+## Freeze reason
+
+{reason}
+
+## Reviewer findings
+
+{findings}
+
+## Recent check output
+
+{checks}
+
+Diagnose the problem and make the smallest safe fix in this worktree. Results will be committed, checks re-run, and a fresh reviewer will verify. Reply with the TriageReport JSON handoff only, nothing else."#,
+        team_task.title, team_task.task
     )
 }
 
@@ -577,6 +649,10 @@ mod tests {
         let sys = reviewer_system_prompt().expect("prompt");
         assert!(sys.contains("reviewer"));
         assert!(sys.contains("\"findings\""));
+
+        let triage_sys = triage_system_prompt().expect("triage prompt");
+        assert!(triage_sys.contains("triage"));
+        assert!(triage_sys.contains("TriageReport"));
     }
 
     #[test]
@@ -632,5 +708,10 @@ mod tests {
         assert!(p.contains("diff --git a b"));
         assert!(p.contains("```diff"));
         assert!(p.contains("None."));
+
+        let triage = triage_prompt(&task(), &plan(), "checks failed", &[], Some("boom"));
+        assert!(triage.contains("Freeze reason"));
+        assert!(triage.contains("checks failed"));
+        assert!(triage.contains("boom"));
     }
 }

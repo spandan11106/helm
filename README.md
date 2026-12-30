@@ -50,7 +50,7 @@ max_depth = 2
 max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
-escalate_after_round = 2
+escalate_after_failed_rounds = 1
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -63,7 +63,11 @@ model = "deepseek/deepseek-flash"
 escalation_model = "deepseek/deepseek-v4-pro"
 
 [roles.reviewer]
-model = "deepseek/deepseek-v4-pro"
+model = "deepseek/deepseek-flash"
+escalation_model = "deepseek/deepseek-v4-pro"
+
+[roles.triage]
+model = "deepseek/deepseek-flash"
 
 [checks]
 commands = ["cargo build", "cargo test"]
@@ -82,7 +86,12 @@ Cost-reducing behavior built in:
 - parallel turn concurrency limit (`max_parallel_turns`) and total team limit
   (`max_teams`)
 - turn timeouts; interrupts in-flight sibling sessions when a team freezes
-- escalated models only after `escalate_after_round` completed rounds (when configured)
+- model escalation is failure-based: roles start on cheap models and switch to
+  `escalation_model` only after `escalate_after_failed_rounds` failed rounds
+  (when configured)
+- before a frozen sub-team is escalated to the main agent, a cheap `triage`
+  agent gets one attempt to diagnose/fix it; if triage fails, the main agent
+  receives the freeze report
 - incremental reviewer diffs after round 1, capped findings history, truncated
   check feedback, and compact JSON schemas
 - early freeze on no-progress rounds (no file changes, or identical findings)
@@ -108,8 +117,9 @@ helm run "Implement the attached plan" --plan plan.md
 ```
 
 Helm creates a root integration worktree and branch `helm/<run-id>`, starts a
-private `opencode serve` instance for the run, and asks the main agent to split
-the task into sub-teams. Top-level sub-teams run in their own worktree and branch
+private `opencode serve` instance for the run, and asks the main agent to plan
+the work. By default the main agent creates **one** sub-team; it splits into
+multiple sub-teams only when the task is genuinely too big for a single team. Top-level sub-teams run in their own worktree and branch
 `helm-team/<run-id>/<team-id>` under `run_dir/teams/`, scheduled in dependency
 waves: independent teams run in parallel, approved teams are merged into the
 parent, and teams that declare `depends_on` sibling ids start afterward from

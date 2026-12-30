@@ -19,6 +19,7 @@ pub const MAIN_AGENT: &str = "helm-main";
 pub const PLANNER_AGENT: &str = "helm-planner";
 pub const IMPLEMENTER_AGENT: &str = "helm-implementer";
 pub const REVIEWER_AGENT: &str = "helm-reviewer";
+pub const TRIAGE_AGENT: &str = "helm-triage";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentRole {
@@ -26,6 +27,7 @@ pub enum AgentRole {
     Planner,
     Implementer,
     Reviewer,
+    Triage,
 }
 
 impl AgentRole {
@@ -35,6 +37,7 @@ impl AgentRole {
             AgentRole::Planner => PLANNER_AGENT,
             AgentRole::Implementer => IMPLEMENTER_AGENT,
             AgentRole::Reviewer => REVIEWER_AGENT,
+            AgentRole::Triage => TRIAGE_AGENT,
         }
     }
 
@@ -44,6 +47,7 @@ impl AgentRole {
             AgentRole::Planner => &cfg.roles.planner,
             AgentRole::Implementer => &cfg.roles.implementer,
             AgentRole::Reviewer => &cfg.roles.reviewer,
+            AgentRole::Triage => cfg.roles.triage_role(),
         }
     }
 }
@@ -570,6 +574,10 @@ fn generated_config(cfg: &Config) -> Result<serde_json::Value> {
         role.split_model()?;
         role.split_escalation_model()?;
     }
+    if let Some(triage) = &cfg.roles.triage {
+        triage.split_model()?;
+        triage.split_escalation_model()?;
+    }
 
     let read_only_permissions = serde_json::json!([
         {"action": "*", "resource": "*", "effect": "deny"},
@@ -631,12 +639,35 @@ fn generated_config(cfg: &Config) -> Result<serde_json::Value> {
         "steps": steps_for(AgentRole::Reviewer, cfg),
         "permissions": read_only_permissions,
     });
+    let triage = serde_json::json!({
+        "model": cfg.roles.triage_role().model,
+        "system": handoff::triage_system_prompt()?,
+        "description": "Helm triage agent. Makes one cheap rescue attempt for a frozen sub-team.",
+        "mode": "primary",
+        "hidden": true,
+        "steps": steps_for(AgentRole::Triage, cfg),
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "question", "resource": "*", "effect": "deny"},
+            {"action": "subagent", "resource": "*", "effect": "deny"},
+            {"action": "browser", "resource": "*", "effect": "deny"},
+            {"action": "webfetch", "resource": "*", "effect": "deny"},
+            {"action": "websearch", "resource": "*", "effect": "deny"},
+            {"action": "external_directory", "resource": "*", "effect": "deny"},
+            {"action": "skill", "resource": "*", "effect": "deny"},
+            {"action": "todowrite", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*.env", "effect": "deny"},
+            {"action": "read", "resource": "*.env.*", "effect": "deny"},
+            {"action": "read", "resource": "*.env.example", "effect": "allow"}
+        ]
+    });
 
     let mut agents = serde_json::Map::new();
     agents.insert(MAIN_AGENT.to_string(), main);
     agents.insert(PLANNER_AGENT.to_string(), planner);
     agents.insert(IMPLEMENTER_AGENT.to_string(), implementer);
     agents.insert(REVIEWER_AGENT.to_string(), reviewer);
+    agents.insert(TRIAGE_AGENT.to_string(), triage);
 
     let generated = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
@@ -656,6 +687,7 @@ fn steps_for(role: AgentRole, cfg: &Config) -> u32 {
         AgentRole::Planner => 12,
         AgentRole::Implementer => 40,
         AgentRole::Reviewer => 12,
+        AgentRole::Triage => 20,
     })
 }
 
@@ -868,6 +900,8 @@ mod tests {
         assert!(agents[REVIEWER_AGENT]["permissions"][0]["effect"] == "deny");
         assert_eq!(agents[MAIN_AGENT]["steps"], 8);
         assert_eq!(agents[IMPLEMENTER_AGENT]["steps"], 40);
+        assert_eq!(agents[REVIEWER_AGENT]["model"], "deepseek/deepseek-v4-pro");
+        assert_eq!(agents[TRIAGE_AGENT]["model"], "deepseek/deepseek-v4-pro");
         assert_eq!(value["mcp"], serde_json::json!({}));
     }
 }

@@ -22,8 +22,8 @@ pub struct Limits {
     pub max_parallel_turns: u32,
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
-    #[serde(default = "default_escalate_after_round")]
-    pub escalate_after_round: u32,
+    #[serde(default = "default_escalate_after_failed_rounds")]
+    pub escalate_after_failed_rounds: u32,
 }
 
 fn default_max_depth() -> u32 {
@@ -42,8 +42,8 @@ fn default_turn_timeout_secs() -> u64 {
     900
 }
 
-fn default_escalate_after_round() -> u32 {
-    2
+fn default_escalate_after_failed_rounds() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -52,12 +52,16 @@ pub struct Roles {
     pub planner: Role,
     pub implementer: Role,
     pub reviewer: Role,
+    /// Optional cheap recovery agent used before escalating a frozen team to main.
+    /// Falls back to the planner role's model when omitted.
+    #[serde(default)]
+    pub triage: Option<Role>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Role {
     pub model: String,
-    /// Stronger model used once `limits.escalate_after_round` is reached.
+    /// Stronger model used once `limits.escalate_after_failed_rounds` is reached.
     #[serde(default)]
     pub escalation_model: Option<String>,
     /// OpenCode agent step limit (`steps`); role-specific defaults are used when absent.
@@ -82,6 +86,12 @@ impl Role {
             .as_deref()
             .map(split_model_str)
             .transpose()
+    }
+}
+
+impl Roles {
+    pub fn triage_role(&self) -> &Role {
+        self.triage.as_ref().unwrap_or(&self.planner)
     }
 }
 
@@ -122,15 +132,19 @@ impl Config {
         if self.limits.turn_timeout_secs == 0 {
             bail!("limits.turn_timeout_secs must be > 0");
         }
-        if self.limits.escalate_after_round == 0 {
-            bail!("limits.escalate_after_round must be > 0");
+        if self.limits.escalate_after_failed_rounds == 0 {
+            bail!("limits.escalate_after_failed_rounds must be > 0");
         }
-        for role in [
+        let mut roles = vec![
             &self.roles.main,
             &self.roles.planner,
             &self.roles.implementer,
             &self.roles.reviewer,
-        ] {
+        ];
+        if let Some(triage) = &self.roles.triage {
+            roles.push(triage);
+        }
+        for role in roles {
             role.split_model()?;
             role.split_escalation_model()?;
             if matches!(role.steps, Some(0)) {
@@ -160,7 +174,7 @@ max_rounds = 3
 max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
-escalate_after_round = 2
+escalate_after_failed_rounds = 1
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -175,6 +189,9 @@ steps = 30
 
 [roles.reviewer]
 model = "deepseek/deepseek-v4-pro"
+
+[roles.triage]
+model = "deepseek/deepseek-flash"
 
 [checks]
 commands = ["cargo build", "cargo test"]
@@ -195,7 +212,7 @@ commands = ["cargo build", "cargo test"]
         assert_eq!(cfg.limits.max_teams, 12);
         assert_eq!(cfg.limits.max_parallel_turns, 4);
         assert_eq!(cfg.limits.turn_timeout_secs, 900);
-        assert_eq!(cfg.limits.escalate_after_round, 2);
+        assert_eq!(cfg.limits.escalate_after_failed_rounds, 1);
         assert_eq!(cfg.checks.commands.len(), 2);
         let (p, m) = cfg.roles.implementer.split_model().expect("split");
         assert_eq!((p.as_str(), m.as_str()), ("deepseek", "deepseek-flash"));
@@ -231,7 +248,7 @@ commands = ["true"]
         assert_eq!(cfg.limits.max_teams, 12);
         assert_eq!(cfg.limits.max_parallel_turns, 4);
         assert_eq!(cfg.limits.turn_timeout_secs, 900);
-        assert_eq!(cfg.limits.escalate_after_round, 2);
+        assert_eq!(cfg.limits.escalate_after_failed_rounds, 1);
     }
 
     #[test]
@@ -299,7 +316,7 @@ commands = ["true"]
         bad.limits.turn_timeout_secs = 0;
         assert!(bad.validate().is_err());
         let mut bad = cfg;
-        bad.limits.escalate_after_round = 0;
+        bad.limits.escalate_after_failed_rounds = 0;
         assert!(bad.validate().is_err());
     }
 

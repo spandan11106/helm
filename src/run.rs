@@ -1,6 +1,6 @@
 use crate::config::{Config, Limits};
 use crate::handoff::{
-    self, Finding, Implemented, MainPlan, MainReport, Review, TeamPlan, TeamTask,
+    self, Finding, Implemented, MainPlan, MainReport, Review, TeamPlan, TeamTask, TriageReport,
 };
 use crate::opencode::{AgentRole, Opencode, Usage};
 use crate::workspace::Workspace;
@@ -74,6 +74,9 @@ pub struct TeamRecord {
     pub planner_session: Option<String>,
     pub plan: Option<TeamPlan>,
     pub planner_usage: Option<Usage>,
+    pub triage_summary: Option<String>,
+    pub triage_usage: Option<Usage>,
+    pub triage_review_usage: Option<Usage>,
     pub children: Vec<TeamRecord>,
     pub implementer_session: Option<String>,
     pub rounds: Vec<RoundRecord>,
@@ -101,6 +104,9 @@ impl TeamRecord {
             planner_session: None,
             plan: None,
             planner_usage: None,
+            triage_summary: None,
+            triage_usage: None,
+            triage_review_usage: None,
             children: Vec::new(),
             implementer_session: None,
             rounds: Vec::new(),
@@ -154,6 +160,7 @@ pub struct FreezeReport {
     pub worktree: PathBuf,
     pub round: Option<u32>,
     pub implemented_summary: Option<String>,
+    pub triage_summary: Option<String>,
     pub findings: Vec<Finding>,
     pub checks: Option<CheckSummary>,
 }
@@ -512,6 +519,7 @@ async fn run_team_inner(
     );
     let mut last_reviewed_commit: Option<String> = None;
     let mut implementer_escalated = false;
+    let mut failed_rounds: u32 = 0;
 
     for round in 1..=cfg.limits.max_rounds {
         if let Some(reason) = stop_reason(&state).await {
@@ -527,7 +535,7 @@ async fn run_team_inner(
         }
 
         // Escalate to a stronger implementer model after the configured round.
-        if !implementer_escalated && round > cfg.limits.escalate_after_round {
+        if !implementer_escalated && failed_rounds >= cfg.limits.escalate_after_failed_rounds {
             if let Some(model) = cfg.roles.implementer.escalation_model.as_deref() {
                 oc.switch_model(&implementer_session, model)
                     .await
@@ -608,8 +616,36 @@ async fn run_team_inner(
                 let reason = format!(
                     "no progress: implementer made no changes in round {round} for sub-team {team_id} and checks still fail"
                 );
-                return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+                if let Some(outcome) = try_triage(
+                    &state,
+                    &oc,
+                    &cfg,
+                    &path,
+                    &team_ws,
+                    &team_task,
+                    &plan,
+                    &reason,
+                    &past,
+                    Some(&checks.output),
+                    round,
+                    &checks_log_dir,
+                    &past,
+                )
+                .await?
+                {
+                    return Ok(outcome);
+                }
+                return finish_team(
+                    &state,
+                    &path,
+                    Outcome::Frozen {
+                        reason: format!("{reason} (triage attempt failed)"),
+                    },
+                    &oc,
+                )
+                .await;
             }
+            failed_rounds += 1;
             feedback = excerpt(&checks.output, 4000);
             continue;
         }
@@ -626,7 +662,7 @@ async fn run_team_inner(
             .await;
         }
 
-        let reviewer_escalation = if round > cfg.limits.escalate_after_round {
+        let reviewer_escalation = if failed_rounds >= cfg.limits.escalate_after_failed_rounds {
             cfg.roles.reviewer.escalation_model.as_deref()
         } else {
             None
@@ -693,7 +729,34 @@ async fn run_team_inner(
             let reason = format!(
                 "no progress: implementer made no changes in round {round} for sub-team {team_id} but reviewer still has blocking findings"
             );
-            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+            if let Some(outcome) = try_triage(
+                &state,
+                &oc,
+                &cfg,
+                &path,
+                &team_ws,
+                &team_task,
+                &plan,
+                &reason,
+                &review.findings,
+                None,
+                round,
+                &checks_log_dir,
+                &past,
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
+            return finish_team(
+                &state,
+                &path,
+                Outcome::Frozen {
+                    reason: format!("{reason} (triage attempt failed)"),
+                },
+                &oc,
+            )
+            .await;
         }
 
         let new_feedback = handoff::render_findings(&review.findings);
@@ -701,8 +764,36 @@ async fn run_team_inner(
             let reason = format!(
                 "no progress: reviewer reported identical findings twice for sub-team {team_id} (round {round})"
             );
-            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+            if let Some(outcome) = try_triage(
+                &state,
+                &oc,
+                &cfg,
+                &path,
+                &team_ws,
+                &team_task,
+                &plan,
+                &reason,
+                &review.findings,
+                None,
+                round,
+                &checks_log_dir,
+                &past,
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
+            return finish_team(
+                &state,
+                &path,
+                Outcome::Frozen {
+                    reason: format!("{reason} (triage attempt failed)"),
+                },
+                &oc,
+            )
+            .await;
         }
+        failed_rounds += 1;
         previous_feedback = Some(new_feedback.clone());
         feedback = new_feedback;
         extend_past(&mut past, review.findings);
@@ -712,7 +803,154 @@ async fn run_team_inner(
         "max_rounds ({}) reached without approval for sub-team {team_id}",
         cfg.limits.max_rounds
     );
-    finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await
+    if let Some(outcome) = try_triage(
+        &state,
+        &oc,
+        &cfg,
+        &path,
+        &team_ws,
+        &team_task,
+        &plan,
+        &reason,
+        &past,
+        None,
+        cfg.limits.max_rounds,
+        &checks_log_dir,
+        &past,
+    )
+    .await?
+    {
+        return Ok(outcome);
+    }
+    finish_team(
+        &state,
+        &path,
+        Outcome::Frozen {
+            reason: format!("{reason} (triage attempt failed)"),
+        },
+        &oc,
+    )
+    .await
+}
+
+/// One cheap triage attempt before a frozen team is escalated to the main agent.
+/// The triage agent may edit the team's worktree; changes are committed and
+/// verified with checks + a fresh reviewer. Returns `Some(outcome)` when the
+/// outcome is final (rescued or a triage-turn failure already froze the team),
+/// `None` when triage failed and the caller should freeze and report to main.
+#[allow(clippy::too_many_arguments)]
+async fn try_triage(
+    state: &SharedState,
+    oc: &Opencode,
+    cfg: &Config,
+    path: &[usize],
+    team_ws: &Workspace,
+    team_task: &TeamTask,
+    plan: &TeamPlan,
+    reason: &str,
+    findings: &[Finding],
+    checks_output: Option<&str>,
+    round: u32,
+    checks_log_dir: &Path,
+    past: &[Finding],
+) -> Result<Option<Outcome>> {
+    if stop_reason(state).await.is_some() {
+        return Ok(None);
+    }
+    let team_id = snapshot(state, |r| team_at(r, path).team_id.clone()).await;
+
+    let triage_session = oc
+        .new_session(AgentRole::Triage, team_ws.worktree())
+        .await
+        .with_context(|| format!("failed to create triage session for team {team_id}"))?;
+    let prompt = handoff::triage_prompt(team_task, plan, reason, findings, checks_output);
+    let (report, usage): (TriageReport, Usage) = match team_turn::<TriageReport>(
+        state,
+        oc,
+        path,
+        &triage_session,
+        &prompt,
+        &format!("triage turn for team {team_id}"),
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(outcome) => return Ok(Some(outcome)),
+    };
+    update_state(state, |s| {
+        s.record.totals.add(&usage);
+        let team = team_mut(&mut s.record, path);
+        team.triage_usage = Some(usage);
+        team.triage_summary = Some(report.summary.clone());
+        Ok(())
+    })
+    .await?;
+
+    if !report.changed {
+        return Ok(None);
+    }
+    let before_head = team_ws
+        .head()
+        .with_context(|| format!("failed to resolve HEAD before triage for team {team_id}"))?;
+    let triage_round = round + 1;
+    let commit = team_ws
+        .commit(triage_round)
+        .with_context(|| format!("failed to commit triage changes for team {team_id}"))?;
+    if commit == before_head {
+        return Ok(None);
+    }
+
+    let checks = team_ws
+        .run_checks(&cfg.checks.commands, triage_round, checks_log_dir)
+        .await
+        .with_context(|| format!("failed to run checks after triage for team {team_id}"))?;
+    if !checks.passed {
+        return Ok(None);
+    }
+
+    // Fresh reviewer verifies the triage fix; use the reviewer escalation model
+    // when configured because this is already a recovery attempt.
+    let reviewer_session = oc
+        .new_session_with_model(
+            AgentRole::Reviewer,
+            team_ws.worktree(),
+            cfg.roles.reviewer.escalation_model.as_deref(),
+        )
+        .await
+        .with_context(|| format!("failed to create triage reviewer session for team {team_id}"))?;
+    let diff = team_ws
+        .diff_from_base()
+        .with_context(|| format!("failed to compute diff after triage for team {team_id}"))?;
+    let done = Implemented {
+        summary: report.summary.clone(),
+        decisions: report.decisions.clone(),
+        unsure: Vec::new(),
+    };
+    let prompt = handoff::review_prompt(team_task, plan, &diff, &done, past);
+    let (review, review_usage): (Review, Usage) = match team_turn::<Review>(
+        state,
+        oc,
+        path,
+        &reviewer_session,
+        &prompt,
+        &format!("triage verification review for team {team_id}"),
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(outcome) => return Ok(Some(outcome)),
+    };
+    update_state(state, |s| {
+        s.record.totals.add(&review_usage);
+        team_mut(&mut s.record, path).triage_review_usage = Some(review_usage);
+        Ok(())
+    })
+    .await?;
+
+    if review.is_approved() {
+        return Ok(Some(finish_team(state, path, Outcome::Approved, oc).await?));
+    }
+    Ok(None)
 }
 
 fn sibling_path(parent: Option<&[usize]>, index: usize) -> Vec<usize> {
@@ -998,6 +1236,7 @@ fn collect_team_freeze(team: &TeamRecord, out: &mut Vec<FreezeReport>) {
             round: last_round.map(|r| r.round),
             implemented_summary: last_round
                 .and_then(|r| r.implemented.as_ref().map(|d| d.summary.clone())),
+            triage_summary: team.triage_summary.clone(),
             findings: last_round
                 .and_then(|r| r.review.as_ref().map(|rev| rev.findings.clone()))
                 .unwrap_or_default(),
@@ -1027,6 +1266,9 @@ fn render_freeze_reports(reports: &[FreezeReport]) -> String {
         }
         if let Some(summary) = &report.implemented_summary {
             out.push_str(&format!("- Last implementer summary: {summary}\n"));
+        }
+        if let Some(summary) = &report.triage_summary {
+            out.push_str(&format!("- Cheap triage attempt summary: {summary}\n"));
         }
         out.push_str("\n### Assigned task\n\n");
         out.push_str(&report.task);
@@ -1230,7 +1472,7 @@ mod tests {
             max_teams: 12,
             max_parallel_turns: 4,
             turn_timeout_secs: 900,
-            escalate_after_round: 2,
+            escalate_after_failed_rounds: 1,
         }
     }
 

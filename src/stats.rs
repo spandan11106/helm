@@ -33,6 +33,7 @@ pub fn print_stats(run_ref: &str) -> Result<()> {
     let mut planner = RoleStats::default();
     let mut implementer = RoleStats::default();
     let mut reviewer = RoleStats::default();
+    let mut triage = RoleStats::default();
 
     if let Some(usage) = &record.main_usage {
         main.add(usage);
@@ -41,7 +42,13 @@ pub fn print_stats(run_ref: &str) -> Result<()> {
         main.add(usage);
     }
     for team in &record.teams {
-        collect_roles(team, &mut planner, &mut implementer, &mut reviewer);
+        collect_roles(
+            team,
+            &mut planner,
+            &mut implementer,
+            &mut reviewer,
+            &mut triage,
+        );
     }
 
     let roles = [
@@ -49,6 +56,7 @@ pub fn print_stats(run_ref: &str) -> Result<()> {
         ("planner", &planner),
         ("implementer", &implementer),
         ("reviewer", &reviewer),
+        ("triage", &triage),
     ];
     let total_cost: f64 = roles.iter().map(|(_, r)| r.cost_usd).sum();
     let total_calls: u32 = roles.iter().map(|(_, r)| r.calls).sum();
@@ -110,9 +118,16 @@ fn collect_roles(
     planner: &mut RoleStats,
     implementer: &mut RoleStats,
     reviewer: &mut RoleStats,
+    triage: &mut RoleStats,
 ) {
     if let Some(usage) = &team.planner_usage {
         planner.add(usage);
+    }
+    if let Some(usage) = &team.triage_usage {
+        triage.add(usage);
+    }
+    if let Some(usage) = &team.triage_review_usage {
+        reviewer.add(usage);
     }
     for round in &team.rounds {
         if let Some(usage) = &round.implementer_usage {
@@ -123,11 +138,11 @@ fn collect_roles(
         }
     }
     for child in &team.children {
-        collect_roles(child, planner, implementer, reviewer);
+        collect_roles(child, planner, implementer, reviewer, triage);
     }
 }
 
-fn team_cost(team: &TeamRecord) -> (f64, f64, f64, f64) {
+fn team_cost(team: &TeamRecord) -> (f64, f64, f64, f64, f64) {
     let planner = team
         .planner_usage
         .as_ref()
@@ -147,19 +162,29 @@ fn team_cost(team: &TeamRecord) -> (f64, f64, f64, f64) {
             .map(|u| u.cost_usd)
             .unwrap_or(0.0);
     }
-    let own = planner + implementer + reviewer;
+    let triage = team
+        .triage_usage
+        .as_ref()
+        .map(|u| u.cost_usd)
+        .unwrap_or(0.0)
+        + team
+            .triage_review_usage
+            .as_ref()
+            .map(|u| u.cost_usd)
+            .unwrap_or(0.0);
+    let own = planner + implementer + reviewer + triage;
     let subtree = own
         + team
             .children
             .iter()
-            .map(|child| team_cost(child).3)
+            .map(|child| team_cost(child).4)
             .sum::<f64>();
-    (planner, implementer, reviewer, subtree)
+    (planner, implementer, reviewer, triage, subtree)
 }
 
 fn print_team(team: &TeamRecord, indent: usize) {
-    let (planner, implementer, reviewer, subtree) = team_cost(team);
-    let own = planner + implementer + reviewer;
+    let (planner, implementer, reviewer, triage, subtree) = team_cost(team);
+    let own = planner + implementer + reviewer + triage;
     let outcome = team
         .outcome
         .as_ref()
@@ -167,7 +192,7 @@ fn print_team(team: &TeamRecord, indent: usize) {
         .unwrap_or_else(|| "pending".to_string());
     let pad = "  ".repeat(indent + 1);
     println!(
-        "{pad}{} [{}] {} — ${own:.4} (planner ${planner:.4}, implementer ${implementer:.4}, reviewer ${reviewer:.4}) subtree ${subtree:.4}",
+        "{pad}{} [{}] {} — ${own:.4} (planner ${planner:.4}, implementer ${implementer:.4}, reviewer ${reviewer:.4}, triage ${triage:.4}) subtree ${subtree:.4}",
         team.team_id, outcome, team.title
     );
     for child in &team.children {

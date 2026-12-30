@@ -4,8 +4,9 @@ max_depth = 2
 max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
-# Use escalation_model only after this many completed rounds (round N+1 onward).
-escalate_after_round = 2
+# Escalate to a role's escalation_model after this many failed rounds (checks
+# failed or reviewer found blocking issues). Round 1 always uses cheap models.
+escalate_after_failed_rounds = 1
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -21,9 +22,14 @@ escalation_model = "deepseek/deepseek-v4-pro"
 # steps = 40
 
 [roles.reviewer]
-model = "deepseek/deepseek-v4-pro"
-# escalation_model = "deepseek/deepseek-v4-pro"
+model = "deepseek/deepseek-flash"
+escalation_model = "deepseek/deepseek-v4-pro"
 # steps = 12
+
+# Optional cheap recovery agent; falls back to the planner model when omitted.
+[roles.triage]
+model = "deepseek/deepseek-flash"
+# steps = 20
 
 [checks]
 commands = ["cargo build", "cargo test"]
