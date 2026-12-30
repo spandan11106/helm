@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct MainPlan {
     pub summary: String,
+    /// True for small, single-module, well-scoped tasks: skip planner and
+    /// reviewer unless checks fail or the diff exceeds configured thresholds.
+    pub fast_path: bool,
     pub teams: Vec<TeamTask>,
 }
 
@@ -45,6 +48,9 @@ pub struct TeamTask {
 pub struct TeamPlan {
     pub summary: String,
     pub steps: Vec<String>,
+    /// Exact repo-relative files/directories this plan will create or change.
+    #[serde(default)]
+    pub placement: Vec<String>,
     pub decisions: Vec<String>,
     pub use_subteams: bool,
     pub subtasks: Vec<TeamTask>,
@@ -85,7 +91,11 @@ pub fn main_system_prompt() -> Result<String> {
     Ok(format!(
         r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into parallel sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in its own git worktree branched from the run's base. Approved sub-teams are merged back by Helm.
 
+Also set `fast_path`: true when the task is small, single-module, and well-scoped (expected diff roughly <=5 files and <=250 changed lines), false for multi-module, cross-cutting, ambiguous, or large work. A fast-path run still uses one implementer and runs checks, but skips planner/reviewer unless checks fail or the diff is too large. When `fast_path` is true, `teams` must contain exactly one team.
+
 Decide how many sub-teams to use. DEFAULT TO EXACTLY ONE sub-team. Create multiple sub-teams ONLY when the task is genuinely too big for a single sub-team (e.g. several large, clearly independent workstreams that would overwhelm one context). Small and medium tasks, including a single feature with several modules, should be ONE team. Never split work just to add parallelism. Give each team a short unique `id`, a short title, and a self-contained task description. Keep teams focused and avoid overlapping work.
+
+For every module team, put exact repo-relative target files/directories into the planner's `placement` field when planning, and strongly prefer the repository's documented layout (for example feature modules under `src/modules/<name>/`) over ad-hoc new directories. Do not place feature modules under generic `src/lib/` unless the repo documents that.
 
 Dependencies matter: set `depends_on` to the ids of sibling teams whose output must exist first. Independent module teams can run in parallel with empty `depends_on`; an integration/wiring/test team MUST depend on every module team it imports or calls. Helm runs ready teams in parallel, merges approved teams, then starts dependent teams from the updated merged worktree. Respect the repository's documented module layout and conventions when assigning work.
 
@@ -114,7 +124,7 @@ pub fn planner_system_prompt() -> Result<String> {
     Ok(format!(
         r#"You are the planner for a sub-team in an automated multi-model coding system. You receive one task assigned by the main agent (or by a parent team's planner). The team's implementer and reviewer will run a fix/review loop after you finish.
 
-Review the assigned task and, if it contains a portion of a user-provided plan, go through that part and add any missing details or gaps without discarding or contradicting the user's plan. Do not expect the whole plan document here; the main agent gives you only your team's slice. Produce a concrete plan: summary, ordered steps, and key decisions.
+Review the assigned task and, if it contains a portion of a user-provided plan, go through that part and add any missing details or gaps without discarding or contradicting the user's plan. Do not expect the whole plan document here; the main agent gives you only your team's slice. Produce a concrete plan: summary, ordered steps, explicit `placement` (exact repo-relative file paths/dirs for new/changed files, strictly following the repository's documented directory layout), and key decisions. Never put a feature module under a generic directory when the repo has a documented feature-module location.
 
 Decide whether this team should delegate work to sub-sub-teams. DEFAULT TO `use_subteams: false`. Set it to true ONLY when the assigned work is genuinely too big for this single team and splits cleanly into independent pieces, and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks, each with a unique `id` and `depends_on` listing sibling ids whose changes must be merged first (integration sub-tasks must depend on the module sub-tasks they use). Otherwise set `use_subteams` to false and leave `subtasks` empty. Follow the repository's documented module layout and helper conventions.
 
@@ -139,6 +149,9 @@ Make focused changes using the tools available to you:
 - Read the relevant code before editing it, and keep changes minimal and consistent with the existing style.
 - Follow the team plan and the completed sub-team summaries you are given.
 - Follow the repository's documented layout and conventions (module directories, storage repositories, shared validation/serialization/logging helpers). Do not create parallel duplicate helpers or restructure other teams' files.
+- Start with a tiny inline plan (3-5 lines in your reasoning/decisions), then edit immediately in the same turn; do not spend a separate turn restating the task.
+- Avoid placeholder values (`system`, `null`, `unknown`) when real entity context exists; keep test-only or unbounded in-memory defaults out of production bootstrap; do not couple generic infrastructure to feature-specific defaults.
+- If you add or change an HTTP route, CLI flag, environment variable, or public API/export, update README.md or existing public API docs in the same change.
 - Do not ask questions. Do not spawn subagents. Just do the work.
 - Do not commit; the harness handles git.
 
@@ -163,6 +176,13 @@ Read the repository read-only and judge the provided diff against the sub-team t
 - regressions in existing behavior.
 
 Set `blocking: true` only for issues that MUST be fixed before approval (broken behavior, wrong results, missed requirements). Do not mark style nits or preferences as blocking; use blocking: false for those.
+
+Always check these concrete quality gates and mark violations blocking:
+1. Placement: every new/changed file must match the repository's documented directory layout and the team plan's `placement`; reject new feature files placed outside documented module directories (e.g. a feature module dumped into `src/lib/`).
+2. Placeholder values: does any new audit/notification/domain record hardcode placeholder values (`system`, `null`, `unknown`) when real entity context (user/order/actor) exists?
+3. Bootstrap defaults: does `createApp`/bootstrap wire test-only or unbounded in-memory defaults into production paths instead of making them injectable/opt-in?
+4. Infrastructure coupling: are generic infrastructure files (e.g. `JsonStore`) coupled to feature-specific collection defaults?
+5. Public docs: whenever the diff adds or changes an HTTP route, CLI flag, environment variable, or public API/export, README.md or existing public API docs must be updated in the same diff. Do not treat internal agent docs as a substitute for user-facing README/public docs. Reject if missing.
 
 When finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
 
@@ -402,6 +422,12 @@ fn render_plan(plan: &TeamPlan) -> String {
             out.push_str(&format!("- {step}\n"));
         }
     }
+    if !plan.placement.is_empty() {
+        out.push_str("Placement (required repo-relative paths):\n");
+        for path in &plan.placement {
+            out.push_str(&format!("- {path}\n"));
+        }
+    }
     if !plan.decisions.is_empty() {
         out.push_str("Decisions:\n");
         for decision in &plan.decisions {
@@ -523,6 +549,7 @@ mod tests {
         TeamPlan {
             summary: "fix it".into(),
             steps: vec!["find bug".into(), "fix bug".into()],
+            placement: vec!["src/modules/parser/".into()],
             decisions: vec!["keep API stable".into()],
             use_subteams: false,
             subtasks: vec![],
@@ -569,17 +596,18 @@ mod tests {
     #[test]
     fn parses_main_and_team_plans() {
         let main: MainPlan = parse_json(
-            r#"{"summary":"two parts","teams":[{"id":"a","title":"a","task":"do a","depends_on":[]}]}"#,
+            r#"{"summary":"two parts","fast_path":false,"teams":[{"id":"a","title":"a","task":"do a","depends_on":[]}]}"#,
         )
         .expect("main plan");
         assert_eq!(main.teams.len(), 1);
         let team: TeamPlan = parse_json(
-            r#"{"summary":"s","steps":["x"],"decisions":[],"use_subteams":true,"subtasks":[{"id":"t","title":"t","task":"d","depends_on":["a"]}]}"#,
+            r#"{"summary":"s","steps":["x"],"placement":["src/modules/x/"],"decisions":[],"use_subteams":true,"subtasks":[{"id":"t","title":"t","task":"d","depends_on":["a"]}]}"#,
         )
         .expect("team plan");
         assert!(team.use_subteams);
         assert_eq!(team.subtasks[0].title, "t");
         assert_eq!(team.subtasks[0].depends_on, vec!["a"]);
+        assert_eq!(team.placement, vec!["src/modules/x/"]);
     }
 
     #[test]

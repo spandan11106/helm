@@ -51,6 +51,8 @@ max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
 escalate_after_failed_rounds = 1
+fast_path_max_files = 5
+fast_path_max_changed_lines = 250
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -92,6 +94,13 @@ Cost-reducing behavior built in:
 - before a frozen sub-team is escalated to the main agent, a cheap `triage`
   agent gets one attempt to diagnose/fix it; if triage fails, the main agent
   receives the freeze report
+- fast path for small single-team tasks: skip the planner and give the
+  implementer a tiny inline plan; if checks pass and the diff is within
+  `fast_path_max_files`/`fast_path_max_changed_lines`, approve without a
+  reviewer call; checks failures or larger diffs escalate to review
+- reviewer quality gates cover documented module placement, placeholder values,
+  test-only/unbounded bootstrap defaults, infrastructure coupling, and
+  README/public API docs updates for new routes/APIs
 - incremental reviewer diffs after round 1, capped findings history, truncated
   check feedback, and compact JSON schemas
 - early freeze on no-progress rounds (no file changes, or identical findings)

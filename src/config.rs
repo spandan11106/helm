@@ -24,6 +24,10 @@ pub struct Limits {
     pub turn_timeout_secs: u64,
     #[serde(default = "default_escalate_after_failed_rounds")]
     pub escalate_after_failed_rounds: u32,
+    #[serde(default = "default_fast_path_max_files")]
+    pub fast_path_max_files: u32,
+    #[serde(default = "default_fast_path_max_changed_lines")]
+    pub fast_path_max_changed_lines: u32,
 }
 
 fn default_max_depth() -> u32 {
@@ -44,6 +48,14 @@ fn default_turn_timeout_secs() -> u64 {
 
 fn default_escalate_after_failed_rounds() -> u32 {
     1
+}
+
+fn default_fast_path_max_files() -> u32 {
+    5
+}
+
+fn default_fast_path_max_changed_lines() -> u32 {
+    250
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -135,6 +147,12 @@ impl Config {
         if self.limits.escalate_after_failed_rounds == 0 {
             bail!("limits.escalate_after_failed_rounds must be > 0");
         }
+        if self.limits.fast_path_max_files == 0 {
+            bail!("limits.fast_path_max_files must be > 0");
+        }
+        if self.limits.fast_path_max_changed_lines == 0 {
+            bail!("limits.fast_path_max_changed_lines must be > 0");
+        }
         let mut roles = vec![
             &self.roles.main,
             &self.roles.planner,
@@ -175,6 +193,8 @@ max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
 escalate_after_failed_rounds = 1
+fast_path_max_files = 5
+fast_path_max_changed_lines = 250
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -213,6 +233,10 @@ commands = ["cargo build", "cargo test"]
         assert_eq!(cfg.limits.max_parallel_turns, 4);
         assert_eq!(cfg.limits.turn_timeout_secs, 900);
         assert_eq!(cfg.limits.escalate_after_failed_rounds, 1);
+        assert_eq!(cfg.limits.fast_path_max_files, 5);
+        assert_eq!(cfg.limits.fast_path_max_changed_lines, 250);
+        assert_eq!(cfg.limits.fast_path_max_files, 5);
+        assert_eq!(cfg.limits.fast_path_max_changed_lines, 250);
         assert_eq!(cfg.checks.commands.len(), 2);
         let (p, m) = cfg.roles.implementer.split_model().expect("split");
         assert_eq!((p.as_str(), m.as_str()), ("deepseek", "deepseek-flash"));
@@ -249,6 +273,8 @@ commands = ["true"]
         assert_eq!(cfg.limits.max_parallel_turns, 4);
         assert_eq!(cfg.limits.turn_timeout_secs, 900);
         assert_eq!(cfg.limits.escalate_after_failed_rounds, 1);
+        assert_eq!(cfg.limits.fast_path_max_files, 5);
+        assert_eq!(cfg.limits.fast_path_max_changed_lines, 250);
     }
 
     #[test]
@@ -317,6 +343,12 @@ commands = ["true"]
         assert!(bad.validate().is_err());
         let mut bad = cfg;
         bad.limits.escalate_after_failed_rounds = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = toml::from_str::<Config>(VALID).expect("parse");
+        bad.limits.fast_path_max_files = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = toml::from_str::<Config>(VALID).expect("parse");
+        bad.limits.fast_path_max_changed_lines = 0;
         assert!(bad.validate().is_err());
     }
 

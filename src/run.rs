@@ -68,6 +68,8 @@ pub struct TeamRecord {
     pub title: String,
     pub task: String,
     pub depth: u32,
+    pub fast_path: bool,
+    pub review_skipped: bool,
     pub worktree: PathBuf,
     pub branch: String,
     pub base_commit: String,
@@ -98,6 +100,8 @@ impl TeamRecord {
             title,
             task,
             depth,
+            fast_path: false,
+            review_skipped: false,
             worktree,
             branch,
             base_commit,
@@ -309,6 +313,7 @@ async fn run_loop(
 
     // Run top-level teams as a dependency-aware DAG in waves: independent teams
     // run in parallel; dependent teams branch from the merged parent afterwards.
+    let fast_path = main_plan.fast_path && main_plan.teams.len() == 1;
     let first_frozen = run_sibling_teams(
         state.clone(),
         oc.clone(),
@@ -318,6 +323,7 @@ async fn run_loop(
         &main_plan.teams,
         "",
         0,
+        fast_path,
     )
     .await?;
 
@@ -382,7 +388,7 @@ async fn run_team_inner(
     path: Vec<usize>,
     depth: u32,
 ) -> Result<Outcome> {
-    let (repo, root_task, team_id, team_task, worktree, branch, base_commit) =
+    let (repo, root_task, team_id, team_task, worktree, branch, base_commit, fast_path) =
         snapshot(&state, |r| {
             let team = team_at(r, &path);
             (
@@ -398,6 +404,7 @@ async fn run_team_inner(
                 team.worktree.clone(),
                 team.branch.clone(),
                 team.base_commit.clone(),
+                team.fast_path,
             )
         })
         .await;
@@ -422,39 +429,58 @@ async fn run_team_inner(
         }
     };
 
-    // 1. Plan this team's work.
-    let planner_session = oc
-        .new_session(AgentRole::Planner, team_ws.worktree())
-        .await
-        .with_context(|| format!("failed to create planner session for team {team_id}"))?;
-    update_state(&state, |s| {
-        team_mut(&mut s.record, &path).planner_session = Some(planner_session.clone());
-        Ok(())
-    })
-    .await?;
+    // 1. Plan this team's work. Fast-path teams skip the separate planner call
+    // and let the implementer do a tiny inline plan in the same turn.
+    let plan: TeamPlan = if fast_path {
+        let synthetic = TeamPlan {
+            summary: format!("Fast path (inline plan): {}", team_task.task),
+            steps: Vec::new(),
+            placement: Vec::new(),
+            decisions: Vec::new(),
+            use_subteams: false,
+            subtasks: Vec::new(),
+        };
+        update_state(&state, |s| {
+            team_mut(&mut s.record, &path).plan = Some(synthetic.clone());
+            Ok(())
+        })
+        .await?;
+        synthetic
+    } else {
+        let planner_session = oc
+            .new_session(AgentRole::Planner, team_ws.worktree())
+            .await
+            .with_context(|| format!("failed to create planner session for team {team_id}"))?;
+        update_state(&state, |s| {
+            team_mut(&mut s.record, &path).planner_session = Some(planner_session.clone());
+            Ok(())
+        })
+        .await?;
 
-    let prompt = handoff::planner_prompt(&root_task, &team_task, depth, cfg.limits.max_depth);
-    let (plan, usage): (TeamPlan, Usage) = match team_turn::<TeamPlan>(
-        &state,
-        &oc,
-        &path,
-        &planner_session,
-        &prompt,
-        &format!("planner turn for team {team_id}"),
-    )
-    .await?
-    {
-        Ok(value) => value,
-        Err(outcome) => return Ok(outcome),
+        let prompt = handoff::planner_prompt(&root_task, &team_task, depth, cfg.limits.max_depth);
+        let (plan, usage): (TeamPlan, Usage) = match team_turn::<TeamPlan>(
+            &state,
+            &oc,
+            &path,
+            &planner_session,
+            &prompt,
+            &format!("planner turn for team {team_id}"),
+        )
+        .await?
+        {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        };
+        update_state(&state, |s| {
+            s.record.totals.add(&usage);
+            let team = team_mut(&mut s.record, &path);
+            team.plan = Some(plan.clone());
+            team.planner_usage = Some(usage);
+            Ok(())
+        })
+        .await?;
+        plan
     };
-    update_state(&state, |s| {
-        s.record.totals.add(&usage);
-        let team = team_mut(&mut s.record, &path);
-        team.plan = Some(plan.clone());
-        team.planner_usage = Some(usage);
-        Ok(())
-    })
-    .await?;
 
     // 2. Optionally run nested sub-sub-teams in parallel, then merge them into
     // this team's worktree.
@@ -471,6 +497,7 @@ async fn run_team_inner(
             &plan.subtasks,
             &format!("{team_id}."),
             depth + 1,
+            false,
         )
         .await?
         {
@@ -520,6 +547,7 @@ async fn run_team_inner(
     let mut last_reviewed_commit: Option<String> = None;
     let mut implementer_escalated = false;
     let mut failed_rounds: u32 = 0;
+    let mut force_review = false;
 
     for round in 1..=cfg.limits.max_rounds {
         if let Some(reason) = stop_reason(&state).await {
@@ -645,9 +673,29 @@ async fn run_team_inner(
                 )
                 .await;
             }
+            force_review = true;
             failed_rounds += 1;
             feedback = excerpt(&checks.output, 4000);
             continue;
+        }
+
+        // Fast path: a small passing diff is approved after checks without a
+        // separate reviewer call. Reviewer runs if checks ever failed (above)
+        // or the diff exceeds the configured size thresholds.
+        if fast_path && !force_review {
+            let stats = team_ws
+                .diff_stats()
+                .with_context(|| format!("failed to compute diff stats for team {team_id}"))?;
+            if stats.files <= cfg.limits.fast_path_max_files as usize
+                && stats.changed_lines <= cfg.limits.fast_path_max_changed_lines as usize
+            {
+                update_state(&state, |s| {
+                    team_mut(&mut s.record, &path).review_skipped = true;
+                    Ok(())
+                })
+                .await?;
+                return finish_team(&state, &path, Outcome::Approved, &oc).await;
+            }
         }
 
         if let Some(reason) = stop_reason(&state).await {
@@ -973,6 +1021,7 @@ async fn run_sibling_teams(
     plan_tasks: &[TeamTask],
     id_prefix: &str,
     depth: u32,
+    fast_path: bool,
 ) -> Result<Option<String>> {
     let count = plan_tasks.len();
     if count == 0 {
@@ -1029,7 +1078,7 @@ async fn run_sibling_teams(
             let team_id = format!("{id_prefix}{}", index + 1);
             let worktree = run_dir.join("teams").join(&team_id).join("worktree");
             let branch = format!("helm-team/{run_id}/{team_id}");
-            let record = TeamRecord::new(
+            let mut record = TeamRecord::new(
                 team_id,
                 task.title.clone(),
                 task.task.clone(),
@@ -1038,6 +1087,7 @@ async fn run_sibling_teams(
                 branch,
                 String::new(),
             );
+            record.fast_path = fast_path;
             match parent_path {
                 Some(parent) => team_mut(&mut s.record, parent).children.push(record),
                 None => s.record.teams.push(record),
@@ -1473,6 +1523,8 @@ mod tests {
             max_parallel_turns: 4,
             turn_timeout_secs: 900,
             escalate_after_failed_rounds: 1,
+            fast_path_max_files: 5,
+            fast_path_max_changed_lines: 250,
         }
     }
 

@@ -30,6 +30,13 @@ pub struct CheckResult {
     pub output: String,
 }
 
+/// Size of the committed diff relative to this workspace's base commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffStats {
+    pub files: usize,
+    pub changed_lines: usize,
+}
+
 /// Run `git -C <dir> <args…>` and return its raw stdout, failing with the
 /// command's combined stdout/stderr in the error when git exits non-zero.
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -272,6 +279,29 @@ impl Workspace {
             .with_context(|| format!("failed to diff from base {}", self.base_commit))
     }
 
+    /// Summarize files changed and added+deleted lines from base to HEAD.
+    pub fn diff_stats(&self) -> Result<DiffStats> {
+        let range = format!("{}..HEAD", self.base_commit);
+        let out = git(&self.worktree, &["diff", "--numstat", &range])
+            .with_context(|| format!("failed to compute diff stats for {range}"))?;
+        let mut stats = DiffStats {
+            files: 0,
+            changed_lines: 0,
+        };
+        for line in out.lines() {
+            let mut parts = line.split('\t');
+            let (Some(added), Some(deleted), Some(_path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            stats.files += 1;
+            stats.changed_lines +=
+                added.parse::<usize>().unwrap_or(0) + deleted.parse::<usize>().unwrap_or(0);
+        }
+        Ok(stats)
+    }
+
     /// `git diff --no-color <from>..<to>` for incremental reviews.
     pub fn diff_range(&self, from: &str, to: &str) -> Result<String> {
         let range = format!("{from}..{to}");
@@ -406,6 +436,9 @@ mod tests {
         let diff = ws.diff_range(&first, &second)?;
         assert!(diff.contains("b.txt"), "{diff}");
         assert!(!diff.contains("a.txt"), "{diff}");
+        let stats = ws.diff_stats()?;
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.changed_lines, 2);
         Ok(())
     }
 
