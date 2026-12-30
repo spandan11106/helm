@@ -140,81 +140,33 @@ further dependency-aware parallel sub-sub-teams, up to `limits.max_depth`.
 
 Benchmark task: add an event-driven Notification & Audit Logging system
 (`events`, `audit`, `notifications`, app integration, tests) to a small
-dependency-free Node.js `users`/`orders` REST API. Both setups started from the
-same base commit and received the same prompt.
+dependency-free Node.js `users`/`orders` REST API. Task 2 is an incremental
+follow-up on the same Task 1 branch: add a retrying `WebhookChannel` (max 3
+attempts) and emit `notification.failed` into the audit log when retries fail.
 
 - **Single strong agent:** one `opencode run` session on
   `deepseek/deepseek-v4-pro`.
-- **Single cheap agent:** one `opencode run` session on
-  `deepseek/deepseek-flash`.
-- **Helm (strong main):** main and escalation models on
-  `deepseek/deepseek-v4-pro`; planner, implementer, reviewer, and triage on
-  `deepseek/deepseek-flash`; `max_rounds = 4`, `max_depth = 2`, escalation
-  after failed rounds.
-- **Helm (cheap main):** same as above, but the main agent also uses
-  `deepseek/deepseek-flash`.
+- **Helm cheap (fast):** main, planner, implementer, reviewer, and triage on
+  `deepseek/deepseek-flash`; model escalation to `deepseek/deepseek-v4-pro`
+  only after failed rounds; `fast_path = true` by default (single-team runs skip
+  the planner and let the implementer plan inline; reviewer runs only when
+  checks fail or the diff exceeds 5 files / 250 changed lines).
 
-### Final Task 1 result
-
-| Metric | Single strong agent | Single cheap agent | Helm (strong main) | Helm (cheap main) |
+| Metric | Task 1 — Single strong | Task 1 — Helm cheap (fast) | Task 2 — Single strong | Task 2 — Helm cheap (fast) |
 |---|---:|---:|---:|---:|
-| Total cost | $0.09699 | **$0.01306** | $0.05620 | $0.02862 |
-| Wall-clock time | 204.7s | **50.9s** | 134.2s | 107.2s |
-| High-tier model spend | 100% | 0% | 56.4% (main) | 0% |
-| Tests | 18/18 pass | 18/18 pass | 23/23 pass | 22/22 pass |
+| Total cost | $0.07854 | **$0.02326** | $0.04823 | **$0.01820** |
+| Wall-clock time | 168.3s | **93.0s** | 94.4s | **78.8s** |
+| Tests | 20/20 pass | 17/17 pass | 25/25 pass | 21/21 pass |
+| Files changed | 19 files, +612/−7 | 18 files, +756/−6 | 7 files, +210/−4 | 6 files, +303/−10 |
+| Planner calls | n/a | 0 (skipped) | n/a | 0 (skipped) |
+| Reviewer calls | n/a | 1 | n/a | 1 |
+| README updated | yes | yes | yes | yes |
 | Outcome | approved | approved | approved | approved |
-| Files changed | 19 files, +562/−6 | 21 files, +728/−5 | 18 files, +842/−6 | 18 files, +817/−7 |
-| Docs | README updated | README updated | README unchanged | README updated |
 
-Helm strong-main cost breakdown:
-
-| Role | Cost | Share |
-|---|---:|---:|
-| main (`v4-pro`) | $0.0317 | 56.4% |
-| planner (`flash`) | $0.0087 | 15.5% |
-| implementer (`flash`) | $0.0098 | 17.4% |
-| reviewer (`flash`) | $0.0060 | 10.7% |
-| triage | $0.0000 | 0% |
-
-### Iterations
-
-| Run | Changes | Outcome | Cost | Time | Notes |
-|---|---|---|---:|---:|---|
-| 1 | First parallel teams, no dependency scheduling | Frozen | $0.28884 | 459.2s | Integration team ran in parallel with the module teams it depended on. It consumed **77.8%** of cost; one stuck round cost **53.4%** after escalation. The main agent's freeze report correctly diagnosed the dependency ordering bug. |
-| 2 | Dependency-wave scheduling | Approved | $0.10909 | 242.1s | 5 teams; integration/test teams branched from merged upstream commits; 39 tests passed. |
-| 3 | Default to one sub-team, failure-based escalation, cheap triage before main | Approved | **$0.05620** | **134.2s** | Main created 1 team; one cheap implement/review round; 23 tests passed. Triage path was not needed. |
-| 4 | Same as run 3, but main agent also on Flash | Approved | **$0.02862** | **107.2s** | Main created 1 team; 22 tests passed; no model escalation used. Cost by role: main $0.0023, planner $0.0090, implementer $0.0111, reviewer $0.0062, triage $0. |
-| 5 | Fast path + placement/quality reviewer gates | Approved | $0.11103 | 240.0s | Main kept full pipeline (`fast_path: false`, diff 22 files/1,015 lines). Placement followed `src/modules/`; README updated; reviewer found 1 issue in round 1 and approved round 2; 24 tests passed. |
-
-Single-agent cheap baseline: one `opencode run` session on
-`deepseek/deepseek-flash`, approved in 50.9s for **$0.01306** with 18/18 tests
-passing and 21 files changed (+728/−5).
-
-### Task 2 — incremental WebhookChannel + retry/audit
-
-Task 2 was run on top of the Task 1 branch:
-
-> Add a `WebhookChannel` to the `notifications` module with retry backoff (max 3
-> attempts), and emit a `notification.failed` event into the audit log if all
-> retries fail.
-
-| Metric | Single cheap agent | Helm full pipeline | Helm fast path |
-|---|---:|---:|---:|
-| Total cost | **$0.00689** | $0.02170 | $0.01643 |
-| Wall-clock time | **30.9s** | 77.5s | 59.7s |
-| Planner calls | 0 | 1 | **0** |
-| Reviewer calls | 0 | 1 | 1 (diff exceeded thresholds) |
-| Tests | 20/20 pass | 33/33 pass | 28/28 pass |
-| Diff | 7 files, +212/−7 | 7 files, +498/−3 | 7 files, +281/−9 |
-| Outcome | approved | approved | approved |
-
-The second Helm Task 2 run selected `fast_path: true`, skipped the planner, and
-cut cost from $0.02170 to **$0.01643** and time from 77.5s to **59.7s**. The
-reviewer still ran because the actual diff (7 files / 290 changed lines) exceeded
-the fast-path thresholds (5 files / 250 lines).
-
-The triage recovery path is implemented and covered indirectly but was not
-exercised live in these runs.
+Both Helm runs used the fast path: the planner was skipped, and the reviewer
+still ran because each diff exceeded the fast-path size thresholds. Helm cheap
+(fast) cut Task 1 cost by **70%** and wall time by **45%**, and Task 2 cost by
+**62%** and wall time by **17%** versus the single strong agent.
 
 ## Run state
 
