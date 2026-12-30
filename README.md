@@ -169,7 +169,6 @@ Helm final-run cost breakdown:
 | 2 | Dependency-wave scheduling | Approved | $0.10909 | 242.1s | 5 teams; integration/test teams branched from merged upstream commits; 39 tests passed. |
 | 3 | Default to one sub-team, failure-based escalation, cheap triage before main | Approved | **$0.05620** | **134.2s** | Main created 1 team; one cheap implement/review round; 23 tests passed. Triage path was not needed. |
 
-Benchmark branches and logs are kept in the workspace's `../test/` directory.
 The Task 2 bonus round (adding a retrying `WebhookChannel` and
 `notification.failed` audit event) has not been run yet; the triage recovery
 path is implemented and covered indirectly but was not exercised live in these
