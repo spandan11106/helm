@@ -1,0 +1,19 @@
+[limits]
+max_rounds = 3
+max_usd = 2.0
+max_depth = 2
+
+[roles.main]
+model = "deepseek/deepseek-v4-pro"
+
+[roles.planner]
+model = "deepseek/deepseek-v4-pro"
+
+[roles.implementer]
+model = "deepseek/deepseek-flash"
+
+[roles.reviewer]
+model = "deepseek/deepseek-v4-pro"
+
+[checks]
+commands = ["cargo build", "cargo test"]

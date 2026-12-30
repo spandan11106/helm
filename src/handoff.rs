@@ -1,0 +1,605 @@
+//! Handoff JSON types and prompt builders for the main -> sub-team loop.
+
+use anyhow::{Result, anyhow};
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// What the main agent hands back: the list of sub-teams to run.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct MainPlan {
+    pub summary: String,
+    pub teams: Vec<TeamTask>,
+}
+
+/// A unit of work assigned to a sub-team by the main agent or a parent planner.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct TeamTask {
+    pub title: String,
+    pub task: String,
+}
+
+/// What a sub-team's planner hands back.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct TeamPlan {
+    pub summary: String,
+    pub steps: Vec<String>,
+    pub decisions: Vec<String>,
+    pub use_subteams: bool,
+    pub subtasks: Vec<TeamTask>,
+}
+
+/// What the implementer hands back after finishing a round.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct Implemented {
+    pub summary: String,
+    pub decisions: Vec<String>,
+    pub unsure: Vec<String>,
+}
+
+/// What the reviewer hands back after reading the diff.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct Review {
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct Finding {
+    pub file: String,
+    pub problem: String,
+    pub blocking: bool,
+}
+
+impl Review {
+    /// Approved when no finding is blocking.
+    pub fn is_approved(&self) -> bool {
+        !self.findings.iter().any(|f| f.blocking)
+    }
+}
+
+/// The main agent's system prompt, including the MainPlan JSON schema.
+pub fn main_system_prompt() -> Result<String> {
+    let schema = schema_text::<MainPlan>()?;
+    Ok(format!(
+        r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into sequential sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in the same git worktree one after another.
+
+Decide how many sub-teams to use from the scale of the task. Give each team a short title and a self-contained task description. Keep teams focused and avoid overlapping work.
+
+If the user provides a plan document, do NOT redesign or replace it. Split the plan into sub-teams and copy the relevant plan portion, constraints, and acceptance criteria into each TeamTask.task. Each sub-team planner will review its part and fill in any gaps.
+
+Do not do implementation work yourself. Do not ask questions. You may inspect the repository read-only to judge the scale of the task.
+
+When you are finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
+
+```json
+{schema}
+```
+"#
+    ))
+}
+
+/// The planner agent's system prompt, including the TeamPlan JSON schema.
+pub fn planner_system_prompt() -> Result<String> {
+    let schema = schema_text::<TeamPlan>()?;
+    Ok(format!(
+        r#"You are the planner for a sub-team in an automated multi-model coding system. You receive one task assigned by the main agent (or by a parent team's planner). The team's implementer and reviewer will run a fix/review loop after you finish.
+
+Review the assigned task and, if a user-provided plan document is present, go through the assigned part and add any missing details or gaps without discarding or contradicting the user's plan. Produce a concrete plan: summary, ordered steps, and key decisions.
+
+Decide whether this team should delegate work to sub-sub-teams. Set `use_subteams` to true ONLY when the work splits cleanly into independent pieces and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks. Otherwise set `use_subteams` to false and leave `subtasks` empty.
+
+Do not edit files. Do not ask questions. You may inspect the repository read-only.
+
+When you are finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
+
+```json
+{schema}
+```
+"#
+    ))
+}
+
+/// The implementer's system prompt, including the Implemented JSON schema.
+pub fn implementer_system_prompt() -> Result<String> {
+    let schema = schema_text::<Implemented>()?;
+    Ok(format!(
+        r#"You are the implementer agent in an automated "plan -> implement -> checks -> review" loop working in a git worktree of the user's repository.
+
+Make focused changes using the tools available to you:
+- Read the relevant code before editing it, and keep changes minimal and consistent with the existing style.
+- Follow the team plan and the completed sub-team summaries you are given.
+- Do not ask questions. Do not spawn subagents. Just do the work.
+- Do not commit; the harness handles git.
+
+When you are finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
+
+```json
+{schema}
+```
+"#
+    ))
+}
+
+/// The reviewer's system prompt, including the Review JSON schema.
+pub fn reviewer_system_prompt() -> Result<String> {
+    let schema = schema_text::<Review>()?;
+    Ok(format!(
+        r#"You are the reviewer in an automated plan -> implement -> checks -> review loop, running in a fresh session.
+
+Read the repository read-only and judge the provided diff against the sub-team task and plan. Focus on:
+- correctness and blocking bugs,
+- gaps against the stated requirements and plan,
+- regressions in existing behavior.
+
+Set `blocking: true` only for issues that MUST be fixed before approval (broken behavior, wrong results, missed requirements). Do not mark style nits or preferences as blocking; use blocking: false for those.
+
+When finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
+
+```json
+{schema}
+```
+"#
+    ))
+}
+
+/// The main agent's user prompt.
+pub fn main_prompt(task: &str, plan_doc: Option<&str>) -> String {
+    let plan_section = match plan_doc {
+        Some(plan) if !plan.trim().is_empty() => format!(
+            "The user provided the plan document below. Split it into sub-teams without redesigning it; copy the relevant plan parts into each team's task.\n\n```markdown\n{plan}\n```"
+        ),
+        _ => "None. Decide how many sub-teams are needed from the scale of the task and assign each a clear task.".to_string(),
+    };
+    format!(
+        r#"# User task
+
+{task}
+
+## User-provided plan document
+
+{plan_section}
+
+Reply with the MainPlan JSON handoff only, nothing else."#
+    )
+}
+
+/// The planner's user prompt for a sub-team.
+pub fn planner_prompt(
+    root_task: &str,
+    team_task: &TeamTask,
+    plan_doc: Option<&str>,
+    depth: u32,
+    max_depth: u32,
+) -> String {
+    let plan_section = match plan_doc {
+        Some(plan) if !plan.trim().is_empty() => format!(
+            "The user supplied the plan document below. Go through this team's part of it, add any missing details or gaps, and preserve its requirements.\n\n```markdown\n{plan}\n```"
+        ),
+        _ => "None. Create a plan from the assigned task.".to_string(),
+    };
+    let remaining = max_depth.saturating_sub(depth);
+    format!(
+        r#"# Root task
+
+{root_task}
+
+## Assigned sub-team task
+
+**{}**
+
+{}
+
+## User-provided plan document
+
+{plan_section}
+
+## Delegation depth
+
+Current depth: {depth}. Maximum depth: {max_depth}. Remaining delegation levels: {remaining}.
+If remaining delegation levels is 0 you must set `use_subteams` to false and leave `subtasks` empty.
+
+Reply with the TeamPlan JSON handoff only, nothing else."#,
+        team_task.title, team_task.task
+    )
+}
+
+/// The implementer's user prompt for a round.
+pub fn implement_prompt(
+    team_task: &TeamTask,
+    plan: &TeamPlan,
+    child_summaries: &[String],
+    feedback: &str,
+    past: &[Finding],
+) -> String {
+    let feedback = if feedback.trim().is_empty() {
+        "None. This is the first round."
+    } else {
+        feedback
+    };
+    let plan = render_plan(plan);
+    let children = if child_summaries.is_empty() {
+        "None.".to_string()
+    } else {
+        child_summaries
+            .iter()
+            .map(|summary| format!("- {summary}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let past = render_findings(past);
+    format!(
+        r#"# Sub-team task
+
+**{}**
+
+{}
+
+## Team plan
+
+{plan}
+
+## Completed sub-teams
+
+{children}
+
+## Feedback from previous round
+
+{feedback}
+
+## Previous reviewer findings
+
+{past}
+
+Make the changes now. When you are done, reply with the Implemented JSON handoff only, nothing else."#,
+        team_task.title, team_task.task
+    )
+}
+
+/// The reviewer's user prompt for a round.
+pub fn review_prompt(
+    team_task: &TeamTask,
+    plan: &TeamPlan,
+    diff: &str,
+    done: &Implemented,
+    past: &[Finding],
+) -> String {
+    let handoff = serde_json::to_string_pretty(done).unwrap_or_else(|_| "{}".to_string());
+    let plan = render_plan(plan);
+    let past = render_findings(past);
+    format!(
+        r#"# Sub-team task
+
+**{}**
+
+{}
+
+## Team plan
+
+{plan}
+
+## Implementer handoff
+
+```json
+{handoff}
+```
+
+## Diff from base commit
+
+```diff
+{diff}
+```
+
+## Previous reviewer findings
+
+{past}
+
+Review the diff against the task and plan, then reply with the Review JSON only, nothing else."#,
+        team_task.title, team_task.task
+    )
+}
+
+fn render_plan(plan: &TeamPlan) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Summary: {}\n", plan.summary));
+    if plan.steps.is_empty() {
+        out.push_str("Steps:\n- None.\n");
+    } else {
+        out.push_str("Steps:\n");
+        for step in &plan.steps {
+            out.push_str(&format!("- {step}\n"));
+        }
+    }
+    if !plan.decisions.is_empty() {
+        out.push_str("Decisions:\n");
+        for decision in &plan.decisions {
+            out.push_str(&format!("- {decision}\n"));
+        }
+    }
+    if plan.use_subteams && !plan.subtasks.is_empty() {
+        out.push_str("Delegated sub-sub-teams:\n");
+        for subtask in &plan.subtasks {
+            out.push_str(&format!("- {}: {}\n", subtask.title, subtask.task));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Render findings as a markdown bullet list, or "None." when empty.
+pub fn render_findings(findings: &[Finding]) -> String {
+    if findings.is_empty() {
+        return "None.".to_string();
+    }
+    findings
+        .iter()
+        .map(|f| {
+            let tag = if f.blocking {
+                "blocking"
+            } else {
+                "non-blocking"
+            };
+            format!("- [{tag}] {}: {}", f.file, f.problem)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn schema_text<T: JsonSchema>() -> Result<String> {
+    let schema = schemars::schema_for!(T);
+    Ok(serde_json::to_string_pretty(&schema)?)
+}
+
+/// Parse a JSON value out of model output, tolerating markdown fences and prose.
+pub fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T> {
+    let trimmed = text.trim();
+    let stripped = strip_code_fence(trimmed);
+
+    if let Ok(v) = serde_json::from_str::<T>(stripped) {
+        return Ok(v);
+    }
+
+    // Fall back to the outermost {...} substring.
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
+        if start <= end {
+            if let Ok(v) = serde_json::from_str::<T>(&stripped[start..=end]) {
+                return Ok(v);
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "failed to parse JSON from model output: {}",
+        preview(trimmed)
+    ))
+}
+
+/// Strip a wrapping ``` / ```json fence if present.
+fn strip_code_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    // Drop the language tag on the opening line, if any.
+    let (rest, single_line) = match rest.split_once('\n') {
+        Some((lang, body)) if lang.trim().is_empty() || !lang.trim().contains('`') => (body, false),
+        Some(_) => return text,
+        None => (rest, true),
+    };
+    let Some(inner) = rest.trim_end().strip_suffix("```") else {
+        return text;
+    };
+    let inner = inner.trim();
+    if single_line {
+        // Single-line form: "```json {...} ```".
+        if let Some(after) = inner.strip_prefix("json") {
+            if after.starts_with(char::is_whitespace) {
+                return after.trim();
+            }
+        }
+    }
+    inner
+}
+
+/// Short, char-boundary-safe preview of text for error messages.
+fn preview(text: &str) -> String {
+    const MAX: usize = 120;
+    let mut end = MAX.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == text.len() {
+        format!("{text:?}")
+    } else {
+        format!("{:?}...", &text[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task() -> TeamTask {
+        TeamTask {
+            title: "Fix parser".into(),
+            task: "Fix the parser bug in src/parser.rs".into(),
+        }
+    }
+
+    fn plan() -> TeamPlan {
+        TeamPlan {
+            summary: "fix it".into(),
+            steps: vec!["find bug".into(), "fix bug".into()],
+            decisions: vec!["keep API stable".into()],
+            use_subteams: false,
+            subtasks: vec![],
+        }
+    }
+
+    #[test]
+    fn parse_plain_json() {
+        let v: Review = parse_json(r#"{"findings": []}"#).expect("plain");
+        assert!(v.is_approved());
+    }
+
+    #[test]
+    fn parse_fenced_json() {
+        let v: Review = parse_json("```json\n{\"findings\": []}\n```").expect("fenced");
+        assert!(v.findings.is_empty());
+        let v: Review = parse_json("```\n{\"findings\": []}\n```").expect("plain fence");
+        assert!(v.is_approved());
+    }
+
+    #[test]
+    fn parse_json_surrounded_by_prose() {
+        let text = "Here is my review:\n{\"findings\":[{\"file\":\"a.rs\",\"problem\":\"boom\",\"blocking\":true}]}\nHope that helps.";
+        let v: Review = parse_json(text).expect("prose");
+        assert!(!v.is_approved());
+        assert_eq!(v.findings[0].file, "a.rs");
+    }
+
+    #[test]
+    fn parse_failure_returns_error() {
+        let err = parse_json::<Review>("this is not json at all").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("failed to parse JSON"));
+        assert!(msg.len() < 300, "preview should be short: {msg}");
+    }
+
+    #[test]
+    fn parse_failure_does_not_dump_huge_text() {
+        let big = format!("{} not json", "x".repeat(10_000));
+        let err = parse_json::<Review>(&big).unwrap_err();
+        assert!(err.to_string().len() < 300);
+    }
+
+    #[test]
+    fn parses_main_and_team_plans() {
+        let main: MainPlan =
+            parse_json(r#"{"summary":"two parts","teams":[{"title":"a","task":"do a"}]}"#)
+                .expect("main plan");
+        assert_eq!(main.teams.len(), 1);
+        let team: TeamPlan = parse_json(
+            r#"{"summary":"s","steps":["x"],"decisions":[],"use_subteams":true,"subtasks":[{"title":"t","task":"d"}]}"#,
+        )
+        .expect("team plan");
+        assert!(team.use_subteams);
+        assert_eq!(team.subtasks[0].title, "t");
+    }
+
+    #[test]
+    fn is_approved_blocking_vs_not() {
+        let non_blocking = Finding {
+            file: "a.rs".into(),
+            problem: "nit".into(),
+            blocking: false,
+        };
+        let blocking = Finding {
+            file: "b.rs".into(),
+            problem: "bug".into(),
+            blocking: true,
+        };
+        assert!(Review { findings: vec![] }.is_approved());
+        assert!(
+            Review {
+                findings: vec![non_blocking.clone()]
+            }
+            .is_approved()
+        );
+        assert!(
+            !Review {
+                findings: vec![non_blocking, blocking]
+            }
+            .is_approved()
+        );
+    }
+
+    #[test]
+    fn render_findings_content() {
+        assert_eq!(render_findings(&[]), "None.");
+        let findings = vec![
+            Finding {
+                file: "src/lib.rs".into(),
+                problem: "off-by-one".into(),
+                blocking: true,
+            },
+            Finding {
+                file: "src/main.rs".into(),
+                problem: "rename variable".into(),
+                blocking: false,
+            },
+        ];
+        let out = render_findings(&findings);
+        assert_eq!(
+            out,
+            "- [blocking] src/lib.rs: off-by-one\n- [non-blocking] src/main.rs: rename variable"
+        );
+    }
+
+    #[test]
+    fn system_prompts_embed_schemas() {
+        let main = main_system_prompt().expect("main prompt");
+        assert!(main.contains("MainPlan"));
+        assert!(main.contains("plan document"));
+        assert!(main.contains("\"teams\""));
+
+        let planner = planner_system_prompt().expect("planner prompt");
+        assert!(planner.contains("TeamPlan"));
+        assert!(planner.contains("use_subteams"));
+
+        let sys = implementer_system_prompt().expect("prompt");
+        assert!(sys.contains("implementer"));
+        assert!(sys.contains("\"summary\""));
+
+        let sys = reviewer_system_prompt().expect("prompt");
+        assert!(sys.contains("reviewer"));
+        assert!(sys.contains("\"findings\""));
+    }
+
+    #[test]
+    fn prompts_contain_required_sections() {
+        let main = main_prompt("do the thing", None);
+        assert!(main.contains("# User task"));
+        assert!(main.contains("do the thing"));
+        assert!(main.contains("None. Decide how many sub-teams"));
+
+        let main_with_plan = main_prompt("do the thing", Some("1. first part\n2. second part"));
+        assert!(main_with_plan.contains("1. first part"));
+        assert!(main_with_plan.contains("plan document"));
+
+        let planner = planner_prompt("root", &task(), None, 1, 2);
+        assert!(planner.contains("Fix parser"));
+        assert!(planner.contains("Current depth: 1"));
+        assert!(planner.contains("Remaining delegation levels: 1"));
+
+        let planner_with_plan = planner_prompt("root", &task(), Some("step one"), 0, 0);
+        assert!(planner_with_plan.contains("step one"));
+        assert!(planner_with_plan.contains("Remaining delegation levels: 0"));
+
+        let p = implement_prompt(&task(), &plan(), &[], "", &[]);
+        assert!(p.contains("# Sub-team task"));
+        assert!(p.contains("None. This is the first round."));
+        assert!(p.contains("find bug"));
+        assert!(p.contains("None."));
+
+        let p = implement_prompt(
+            &task(),
+            &plan(),
+            &["child: fixed".into()],
+            "fix the bug",
+            &[],
+        );
+        assert!(p.contains("child: fixed"));
+        assert!(p.contains("fix the bug"));
+
+        let done = Implemented {
+            summary: "done".into(),
+            decisions: vec!["a".into()],
+            unsure: vec![],
+        };
+        let p = review_prompt(&task(), &plan(), "diff --git a b", &done, &[]);
+        assert!(p.contains("## Team plan"));
+        assert!(p.contains("## Implementer handoff"));
+        assert!(p.contains("```json"));
+        assert!(p.contains("diff --git a b"));
+        assert!(p.contains("```diff"));
+        assert!(p.contains("None."));
+    }
+}
