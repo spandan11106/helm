@@ -139,9 +139,11 @@ parent, and teams that declare `depends_on` sibling ids start afterward from
 the updated merged commit. Each sub-team's planner can optionally delegate
 further dependency-aware parallel sub-sub-teams, up to `limits.max_depth`.
 
-## Benchmark
+## Functional smoke-test comparison
 
-Benchmark task: add an event-driven Notification & Audit Logging system
+These Task 1 / Task 2 runs are **functional smoke tests** to verify Helm works end-to-end, not formal benchmarks. Proper benchmarks against a standard/reference implementation will come later.
+
+Smoke-test task: add an event-driven Notification & Audit Logging system
 (`events`, `audit`, `notifications`, app integration, tests) to a small
 dependency-free Node.js `users`/`orders` REST API. Task 2 is an incremental
 follow-up on the same Task 1 branch: add a retrying `WebhookChannel` (max 3
