@@ -18,8 +18,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a coding task in a fresh worktree under ~/.helm/runs
-    Run {
+    /// Implement a coding task in a fresh worktree under ~/.helm/runs
+    Implement {
         /// Task to give to the main agent
         task: String,
         /// Optional plan document; the main agent splits it into sub-teams
@@ -37,7 +37,7 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Run { task, plan } => {
+        Command::Implement { task, plan } => {
             let cwd = match std::env::current_dir() {
                 Ok(path) => path,
                 Err(err) => {

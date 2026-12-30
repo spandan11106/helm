@@ -119,14 +119,14 @@ helm stats <run-id>
 Then, from inside that repository:
 
 ```bash
-helm run "Fix the failing test"
+helm implement "Fix the failing test"
 ```
 
 If you already have a plan document, give it to the main agent so it splits the
 plan across sub-teams:
 
 ```bash
-helm run "Implement the attached plan" --plan plan.md
+helm implement "Implement the attached plan" --plan plan.md
 ```
 
 Helm creates a root integration worktree and branch `helm/<run-id>`, starts a
