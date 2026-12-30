@@ -5,14 +5,19 @@ Controlled multi-model coding loops, written in Rust.
 Helm runs a coding task as a hierarchy of OpenCode sessions:
 
 ```
-main agent -> splits task into sub-teams
-  sub-team -> planner -> (optional sub-sub-teams, recursive)
-           -> implementer -> checks -> reviewer -> approved / retry
+main agent -> splits task into parallel sub-teams
+  sub-team (own worktree) -> planner -> (optional parallel sub-sub-teams)
+                           -> implementer -> checks -> reviewer -> approved / retry
 ```
 
-Each role can use a different model. The implementer keeps one session across
-rounds; each reviewer round gets a fresh session. Helm runs checks itself and
-records the plans, handoffs, commits, tokens, and cost for every step.
+Each role can use a different model. Each sub-team works in its own git worktree
+and branch forked from its parent's current commit, so parallel teams do not
+collide. Approved sub-teams are merged back into the parent worktree in order.
+If a sub-team cannot finish, it is **frozen**: its worktree, branch, and session
+state are preserved, sibling teams stop, and a report is sent back to the main
+agent. The implementer keeps one session across rounds; each reviewer round gets
+a fresh session. Helm runs checks itself and records plans, handoffs, commits,
+tokens, and cost for every step.
 
 ## Requirements
 
@@ -75,11 +80,12 @@ plan across sub-teams:
 helm run "Implement the attached plan" --plan plan.md
 ```
 
-Helm creates a git worktree and branch `helm/<run-id>`, starts a private
-`opencode serve` instance for the run, and runs the main agent followed by each
-sub-team. The main agent decides how many top-level sub-teams the task needs.
-Each sub-team's planner can optionally delegate further sub-sub-teams, up to
-`limits.max_depth`.
+Helm creates a root integration worktree and branch `helm/<run-id>`, starts a
+private `opencode serve` instance for the run, and asks the main agent to split
+the task into sub-teams. Top-level sub-teams run in parallel, each in its own
+worktree and branch `helm-team/<run-id>/<team-id>` under `run_dir/teams/`. Each
+sub-team's planner can optionally delegate further parallel sub-sub-teams, up
+to `limits.max_depth`.
 
 ## Run state
 
@@ -87,13 +93,16 @@ Run state is stored outside the repository under `~/.helm`:
 
 ```
 ~/.helm/runs/<run-id>/
-  run.json          # task, plan, sessions, teams, commits, handoffs, checks, usage, outcome
+  run.json          # task, plan, sessions, team tree, commits, handoffs, checks, usage, outcome
   opencode.json     # generated agent config for this run
-  worktree/         # git worktree where the agents work
+  worktree/         # root integration git worktree
+  teams/<id>/worktree/  # per-sub-team git worktree (preserved when frozen)
   logs/
     opencode.log
     team-<id>/checks-round-<n>.log
 ```
 
 `run.json` is rewritten atomically after every step. The CLI exits `0` when all
-sub-teams are approved and `1` when the run escalates or fails.
+sub-teams are approved and merged, and `1` when a sub-team freezes or the run
+fails. A frozen sub-team's report is stored in `run.json` under
+`freeze_reports`, and the main agent's response is stored under `main_report`.

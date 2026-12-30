@@ -12,6 +12,14 @@ pub struct MainPlan {
     pub teams: Vec<TeamTask>,
 }
 
+/// What the main agent hands back when a sub-team freezes and is reported to it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct MainReport {
+    pub summary: String,
+    pub decisions: Vec<String>,
+    pub next_steps: Vec<String>,
+}
+
 /// A unit of work assigned to a sub-team by the main agent or a parent planner.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct TeamTask {
@@ -57,11 +65,12 @@ impl Review {
     }
 }
 
-/// The main agent's system prompt, including the MainPlan JSON schema.
+/// The main agent's system prompt, including the MainPlan and MainReport JSON schemas.
 pub fn main_system_prompt() -> Result<String> {
-    let schema = schema_text::<MainPlan>()?;
+    let plan_schema = schema_text::<MainPlan>()?;
+    let report_schema = schema_text::<MainReport>()?;
     Ok(format!(
-        r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into sequential sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in the same git worktree one after another.
+        r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into parallel sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in its own git worktree branched from the run's base. Approved sub-teams are merged back by Helm.
 
 Decide how many sub-teams to use from the scale of the task. Give each team a short title and a self-contained task description. Keep teams focused and avoid overlapping work.
 
@@ -69,10 +78,16 @@ If the user provides a plan document, do NOT redesign or replace it. Split the p
 
 Do not do implementation work yourself. Do not ask questions. You may inspect the repository read-only to judge the scale of the task.
 
-When you are finished, reply with ONLY a JSON object matching this JSON schema (no markdown, no prose before or after):
+On the first turn, reply with ONLY a JSON object matching this JSON schema (MainPlan):
 
 ```json
-{schema}
+{plan_schema}
+```
+
+If Helm sends you a report that one or more sub-teams froze, summarize what happened, the key decisions, and concrete next steps. On that turn reply with ONLY a JSON object matching this JSON schema (MainReport):
+
+```json
+{report_schema}
 ```
 "#
     ))
@@ -160,6 +175,17 @@ pub fn main_prompt(task: &str, plan_doc: Option<&str>) -> String {
 {plan_section}
 
 Reply with the MainPlan JSON handoff only, nothing else."#
+    )
+}
+
+/// The main agent's prompt when reporting frozen sub-teams back to it.
+pub fn main_freeze_prompt(report_markdown: &str) -> String {
+    format!(
+        r#"# Frozen sub-team report
+
+{report_markdown}
+
+The run has stopped. Summarize what happened and suggest next steps. Reply with the MainReport JSON handoff only, nothing else."#
     )
 }
 
@@ -563,6 +589,12 @@ mod tests {
         let main_with_plan = main_prompt("do the thing", Some("1. first part\n2. second part"));
         assert!(main_with_plan.contains("1. first part"));
         assert!(main_with_plan.contains("plan document"));
+
+        let freeze = main_freeze_prompt("Sub-team 1 failed");
+        assert!(freeze.contains("Sub-team 1 failed"));
+        assert!(freeze.contains("MainReport"));
+        let sys = main_system_prompt().expect("main prompt");
+        assert!(sys.contains("MainReport"));
 
         let planner = planner_prompt("root", &task(), None, 1, 2);
         assert!(planner.contains("Fix parser"));

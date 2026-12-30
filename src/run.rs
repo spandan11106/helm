@@ -1,18 +1,25 @@
 use crate::config::{Config, Limits};
-use crate::handoff::{self, Finding, Implemented, MainPlan, Review, TeamPlan, TeamTask};
+use crate::handoff::{
+    self, Finding, Implemented, MainPlan, MainReport, Review, TeamPlan, TeamTask,
+};
 use crate::opencode::{AgentRole, Opencode, Usage};
 use crate::workspace::Workspace;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
     Approved,
-    Escalated { reason: String },
+    Frozen { reason: String },
 }
 
 impl Outcome {
@@ -23,7 +30,7 @@ impl Outcome {
     pub fn describe(&self) -> String {
         match self {
             Outcome::Approved => "approved".to_string(),
-            Outcome::Escalated { reason } => format!("escalated: {reason}"),
+            Outcome::Frozen { reason } => format!("frozen: {reason}"),
         }
     }
 }
@@ -42,6 +49,10 @@ pub struct RunRecord {
     pub main_session: Option<String>,
     pub main_plan: Option<MainPlan>,
     pub main_usage: Option<Usage>,
+    pub main_report: Option<MainReport>,
+    pub main_report_usage: Option<Usage>,
+    pub main_report_error: Option<String>,
+    pub freeze_reports: Vec<FreezeReport>,
     pub teams: Vec<TeamRecord>,
     pub totals: Usage,
     pub outcome: Option<Outcome>,
@@ -55,6 +66,9 @@ pub struct TeamRecord {
     pub title: String,
     pub task: String,
     pub depth: u32,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub base_commit: String,
     pub planner_session: Option<String>,
     pub plan: Option<TeamPlan>,
     pub planner_usage: Option<Usage>,
@@ -65,12 +79,23 @@ pub struct TeamRecord {
 }
 
 impl TeamRecord {
-    fn new(team_id: String, title: String, task: String, depth: u32) -> Self {
+    fn new(
+        team_id: String,
+        title: String,
+        task: String,
+        depth: u32,
+        worktree: PathBuf,
+        branch: String,
+        base_commit: String,
+    ) -> Self {
         Self {
             team_id,
             title,
             task,
             depth,
+            worktree,
+            branch,
+            base_commit,
             planner_session: None,
             plan: None,
             planner_usage: None,
@@ -115,6 +140,30 @@ pub struct CheckSummary {
     pub output: String,
 }
 
+/// A frozen sub-team reported back to the main agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreezeReport {
+    pub team_id: String,
+    pub title: String,
+    pub task: String,
+    pub depth: u32,
+    pub reason: String,
+    pub branch: String,
+    pub worktree: PathBuf,
+    pub round: Option<u32>,
+    pub implemented_summary: Option<String>,
+    pub findings: Vec<Finding>,
+    pub checks: Option<CheckSummary>,
+}
+
+struct RunState {
+    record: RunRecord,
+    run_dir: PathBuf,
+    stop: Option<String>,
+}
+
+type SharedState = Arc<Mutex<RunState>>;
+
 /// Run one task against the git repository at `repo`, persisting state under `~/.helm`.
 pub async fn execute(repo: &Path, task: &str, plan_doc: Option<&str>) -> Result<RunRecord> {
     let repo = repo
@@ -129,7 +178,7 @@ pub async fn execute(repo: &Path, task: &str, plan_doc: Option<&str>) -> Result<
 
     let ws = Workspace::create(&repo, &run_id, &run_dir)?;
     let now = now_ms();
-    let mut record = RunRecord {
+    let record = RunRecord {
         run_id,
         task: task.to_string(),
         plan_doc: plan_doc.map(str::to_string),
@@ -142,220 +191,476 @@ pub async fn execute(repo: &Path, task: &str, plan_doc: Option<&str>) -> Result<
         main_session: None,
         main_plan: None,
         main_usage: None,
+        main_report: None,
+        main_report_usage: None,
+        main_report_error: None,
+        freeze_reports: Vec::new(),
         teams: Vec::new(),
         totals: Usage::default(),
         outcome: None,
         started_at_ms: now,
         updated_at_ms: now,
     };
-    save_run(&run_dir, &record)?;
 
-    match run_loop(&mut record, &cfg, &ws, &run_dir, task, plan_doc).await {
+    let state: SharedState = Arc::new(Mutex::new(RunState {
+        record,
+        run_dir: run_dir.clone(),
+        stop: None,
+    }));
+    {
+        let guard = state.lock().await;
+        save_run(&guard.run_dir, &guard.record)?;
+    }
+
+    let cfg = Arc::new(cfg);
+    let result = run_loop(
+        state.clone(),
+        cfg,
+        ws,
+        task.to_string(),
+        plan_doc.map(str::to_string),
+    )
+    .await;
+
+    match result {
         Ok(outcome) => {
-            record.outcome = Some(outcome);
-            record.updated_at_ms = now_ms();
-            save_run(&run_dir, &record)?;
-            Ok(record)
+            update_state(&state, |s| {
+                s.record.outcome = Some(outcome);
+                Ok(())
+            })
+            .await?;
         }
         Err(err) => {
-            record.outcome = Some(Outcome::Escalated {
-                reason: format!("error: {err:#}"),
-            });
-            record.updated_at_ms = now_ms();
-            let _ = save_run(&run_dir, &record);
-            Err(err)
+            let reason = format!("error: {err:#}");
+            let _ = update_state(&state, |s| {
+                s.record.outcome = Some(Outcome::Frozen { reason });
+                Ok(())
+            })
+            .await;
+            return Err(err);
         }
     }
+
+    let record = state.lock().await.record.clone();
+    Ok(record)
 }
 
 async fn run_loop(
-    record: &mut RunRecord,
-    cfg: &Config,
-    ws: &Workspace,
-    run_dir: &Path,
-    task: &str,
-    plan_doc: Option<&str>,
+    state: SharedState,
+    cfg: Arc<Config>,
+    root_ws: Workspace,
+    task: String,
+    plan_doc: Option<String>,
 ) -> Result<Outcome> {
+    let (run_dir, run_id) = snapshot(&state, |r| (r.run_dir.clone(), r.run_id.clone())).await;
     let log_dir = run_dir.join("logs");
     fs::create_dir_all(&log_dir)
         .with_context(|| format!("failed to create {}", log_dir.display()))?;
 
-    let oc = Opencode::start(ws.worktree(), run_dir, cfg).await?;
+    let oc = Arc::new(Opencode::start(root_ws.worktree(), &run_dir, &cfg).await?);
     let main_session = oc
-        .new_session(AgentRole::Main)
+        .new_session(AgentRole::Main, root_ws.worktree())
         .await
         .context("failed to create main agent session")?;
-    record.main_session = Some(main_session.clone());
-    touch_save(record, run_dir)?;
+    update_state(&state, |s| {
+        s.record.main_session = Some(main_session.clone());
+        Ok(())
+    })
+    .await?;
 
-    if let Some(reason) = cost_limit_reached(record, cfg) {
-        return Ok(Outcome::Escalated { reason });
+    if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
+        return Ok(Outcome::Frozen { reason });
     }
 
-    let prompt = handoff::main_prompt(task, plan_doc);
+    let prompt = handoff::main_prompt(&task, plan_doc.as_deref());
     let (main_plan, usage): (MainPlan, Usage) = oc
         .turn(&main_session, &prompt)
         .await
         .context("main agent turn failed")?;
-    record.totals.add(&usage);
-    record.main_plan = Some(main_plan.clone());
-    record.main_usage = Some(usage);
-    touch_save(record, run_dir)?;
+    update_state(&state, |s| {
+        s.record.totals.add(&usage);
+        s.record.main_plan = Some(main_plan.clone());
+        s.record.main_usage = Some(usage);
+        Ok(())
+    })
+    .await?;
 
     if main_plan.teams.is_empty() {
-        return Ok(Outcome::Escalated {
+        return Ok(Outcome::Frozen {
             reason: "main agent returned no sub-teams".to_string(),
         });
     }
 
-    let mut final_outcome = Outcome::Approved;
-    for (index, team_task) in main_plan.teams.iter().enumerate() {
-        if let Some(reason) = cost_limit_reached(record, cfg) {
-            final_outcome = Outcome::Escalated { reason };
-            break;
+    // Create all top-level team records first so their paths remain stable, then
+    // run them in parallel, each in its own worktree branched from the base.
+    let root_base = root_ws
+        .head()
+        .context("failed to resolve root workspace HEAD")?;
+    let team_count = main_plan.teams.len();
+    update_state(&state, |s| {
+        for (index, team_task) in main_plan.teams.iter().enumerate() {
+            let team_id = format!("{}", index + 1);
+            let worktree = run_dir.join("teams").join(&team_id).join("worktree");
+            // Keep team refs out of the `helm/<run-id>` namespace: git cannot
+            // store both refs/heads/helm/<run-id> and refs/heads/helm/<run-id>/1.
+            let branch = format!("helm-team/{run_id}/{team_id}");
+            s.record.teams.push(TeamRecord::new(
+                team_id,
+                team_task.title.clone(),
+                team_task.task.clone(),
+                0,
+                worktree,
+                branch,
+                root_base.clone(),
+            ));
         }
+        Ok(())
+    })
+    .await?;
 
-        let path = vec![index];
-        let team_id = format!("{}", index + 1);
-        record.teams.push(TeamRecord::new(
-            team_id,
-            team_task.title.clone(),
-            team_task.task.clone(),
+    let mut set = JoinSet::new();
+    for index in 0..team_count {
+        set.spawn(run_team(
+            state.clone(),
+            oc.clone(),
+            cfg.clone(),
+            vec![index],
             0,
         ));
-        touch_save(record, run_dir)?;
+    }
+    join_team_set(&state, &mut set).await?;
 
-        let team_outcome =
-            run_team(record, &oc, cfg, ws, run_dir, task, plan_doc, &path, 0).await?;
-        if !team_outcome.is_approved() {
-            final_outcome = team_outcome;
-            break;
+    // Merge approved top-level teams into the root integration worktree in order.
+    let mut first_frozen: Option<String> = None;
+    for index in 0..team_count {
+        let path = vec![index];
+        let (team_id, team_branch, outcome) = snapshot(&state, |r| {
+            let team = team_at(r, &path);
+            (
+                team.team_id.clone(),
+                team.branch.clone(),
+                team.outcome.clone(),
+            )
+        })
+        .await;
+
+        match outcome {
+            Some(Outcome::Approved) => {
+                let message = format!("helm: merge sub-team {team_id}");
+                if let Err(err) = root_ws.merge_branch(&team_branch, &message) {
+                    let reason = format!("merge into root workspace failed: {err:#}");
+                    finish_team(
+                        &state,
+                        &path,
+                        Outcome::Frozen {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?;
+                    if first_frozen.is_none() {
+                        first_frozen = Some(reason);
+                    }
+                }
+            }
+            Some(Outcome::Frozen { reason }) => {
+                if first_frozen.is_none() {
+                    first_frozen = Some(reason);
+                }
+            }
+            None => {
+                let reason = format!("sub-team {team_id} ended without an outcome");
+                finish_team(
+                    &state,
+                    &path,
+                    Outcome::Frozen {
+                        reason: reason.clone(),
+                    },
+                )
+                .await?;
+                if first_frozen.is_none() {
+                    first_frozen = Some(reason);
+                }
+            }
         }
     }
 
-    Ok(final_outcome)
+    let reports = snapshot(&state, collect_freeze_reports).await;
+    if reports.is_empty() && first_frozen.is_none() {
+        return Ok(Outcome::Approved);
+    }
+
+    update_state(&state, |s| {
+        s.record.freeze_reports = reports.clone();
+        Ok(())
+    })
+    .await?;
+
+    // Report frozen sub-teams back to the main agent, unless the USD limit has
+    // already been reached.
+    let cost_blocked = snapshot(&state, |r| r.totals.cost_usd >= cfg.limits.max_usd).await;
+    if cost_blocked {
+        update_state(&state, |s| {
+            s.record.main_report_error = Some("skipped main report: max_usd reached".to_string());
+            Ok(())
+        })
+        .await?;
+    } else {
+        let report_markdown = render_freeze_reports(&reports);
+        let prompt = handoff::main_freeze_prompt(&report_markdown);
+        match oc.turn::<MainReport>(&main_session, &prompt).await {
+            Ok((report, usage)) => {
+                update_state(&state, |s| {
+                    s.record.totals.add(&usage);
+                    s.record.main_report = Some(report);
+                    s.record.main_report_usage = Some(usage);
+                    Ok(())
+                })
+                .await?;
+            }
+            Err(err) => {
+                update_state(&state, |s| {
+                    s.record.main_report_error = Some(format!("{err:#}"));
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+    }
+
+    let reason = first_frozen
+        .or_else(|| reports.first().map(|r| r.reason.clone()))
+        .unwrap_or_else(|| "sub-team frozen".to_string());
+    Ok(Outcome::Frozen { reason })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_team(
-    record: &mut RunRecord,
-    oc: &Opencode,
-    cfg: &Config,
-    ws: &Workspace,
-    run_dir: &Path,
-    root_task: &str,
-    plan_doc: Option<&str>,
-    path: &[usize],
+/// Boxed entry point for a team task. The explicit `Send` bound lets recursive
+/// team spawning through `JoinSet` type-check cleanly.
+fn run_team(
+    state: SharedState,
+    oc: Arc<Opencode>,
+    cfg: Arc<Config>,
+    path: Vec<usize>,
+    depth: u32,
+) -> Pin<Box<dyn Future<Output = Result<Outcome>> + Send + 'static>> {
+    Box::pin(run_team_inner(state, oc, cfg, path, depth))
+}
+
+/// Run one team in its own worktree: planner -> optional parallel sub-teams ->
+/// implementer/reviewer loop. A team that cannot finish is marked `Frozen`, its
+/// worktree is preserved, and the stop signal is raised for siblings.
+async fn run_team_inner(
+    state: SharedState,
+    oc: Arc<Opencode>,
+    cfg: Arc<Config>,
+    path: Vec<usize>,
     depth: u32,
 ) -> Result<Outcome> {
-    let (team_id, team_task) = {
-        let team = team_at(record, path);
-        (
-            team.team_id.clone(),
-            TeamTask {
-                title: team.title.clone(),
-                task: team.task.clone(),
-            },
-        )
-    };
+    let (repo, run_id, root_task, plan_doc, team_id, team_task, worktree, branch, base_commit) =
+        snapshot(&state, |r| {
+            let team = team_at(r, &path);
+            (
+                r.repo.clone(),
+                r.run_id.clone(),
+                r.task.clone(),
+                r.plan_doc.clone(),
+                team.team_id.clone(),
+                TeamTask {
+                    title: team.title.clone(),
+                    task: team.task.clone(),
+                },
+                team.worktree.clone(),
+                team.branch.clone(),
+                team.base_commit.clone(),
+            )
+        })
+        .await;
 
-    if let Some(reason) = cost_limit_reached(record, cfg) {
-        return finish_team(record, path, Outcome::Escalated { reason }, run_dir);
+    if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
+        return finish_team(&state, &path, Outcome::Frozen { reason }).await;
     }
+
+    let team_ws = match Workspace::create_from(&repo, &worktree, &branch, &base_commit) {
+        Ok(ws) => ws,
+        Err(err) => {
+            let reason = format!("failed to create team worktree: {err:#}");
+            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+        }
+    };
 
     // 1. Plan this team's work.
     let planner_session = oc
-        .new_session(AgentRole::Planner)
+        .new_session(AgentRole::Planner, team_ws.worktree())
         .await
         .with_context(|| format!("failed to create planner session for team {team_id}"))?;
-    team_mut(record, path).planner_session = Some(planner_session.clone());
-    touch_save(record, run_dir)?;
+    update_state(&state, |s| {
+        team_mut(&mut s.record, &path).planner_session = Some(planner_session.clone());
+        Ok(())
+    })
+    .await?;
 
-    let prompt =
-        handoff::planner_prompt(root_task, &team_task, plan_doc, depth, cfg.limits.max_depth);
+    let prompt = handoff::planner_prompt(
+        &root_task,
+        &team_task,
+        plan_doc.as_deref(),
+        depth,
+        cfg.limits.max_depth,
+    );
     let (plan, usage): (TeamPlan, Usage) = oc
         .turn(&planner_session, &prompt)
         .await
         .with_context(|| format!("planner turn failed for team {team_id}"))?;
-    record.totals.add(&usage);
-    {
-        let team = team_mut(record, path);
+    update_state(&state, |s| {
+        s.record.totals.add(&usage);
+        let team = team_mut(&mut s.record, &path);
         team.plan = Some(plan.clone());
         team.planner_usage = Some(usage);
-    }
-    touch_save(record, run_dir)?;
+        Ok(())
+    })
+    .await?;
 
-    // 2. Optionally run nested sub-sub-teams sequentially.
+    // 2. Optionally run nested sub-sub-teams in parallel, then merge them into
+    // this team's worktree.
     let mut child_summaries = Vec::new();
     let should_delegate =
         plan.use_subteams && !plan.subtasks.is_empty() && depth < cfg.limits.max_depth;
     if should_delegate {
-        for (index, subtask) in plan.subtasks.iter().enumerate() {
-            if let Some(reason) = cost_limit_reached(record, cfg) {
-                return finish_team(record, path, Outcome::Escalated { reason }, run_dir);
+        let parent_base = team_ws
+            .head()
+            .with_context(|| format!("failed to resolve HEAD for team {team_id}"))?;
+        let child_count = plan.subtasks.len();
+        let parent_id = team_id.clone();
+        let run_dir = snapshot(&state, |r| r.run_dir.clone()).await;
+        update_state(&state, |s| {
+            for (index, subtask) in plan.subtasks.iter().enumerate() {
+                let child_id = format!("{parent_id}.{}", index + 1);
+                let worktree = run_dir.join("teams").join(&child_id).join("worktree");
+                let branch = format!("helm-team/{run_id}/{child_id}");
+                team_mut(&mut s.record, &path)
+                    .children
+                    .push(TeamRecord::new(
+                        child_id,
+                        subtask.title.clone(),
+                        subtask.task.clone(),
+                        depth + 1,
+                        worktree,
+                        branch,
+                        parent_base.clone(),
+                    ));
             }
+            Ok(())
+        })
+        .await?;
 
-            let mut child_path = path.to_vec();
+        let mut set = JoinSet::new();
+        for index in 0..child_count {
+            let mut child_path = path.clone();
             child_path.push(index);
-            let parent_id = team_at(record, path).team_id.clone();
-            let child_id = format!("{}.{}", parent_id, index + 1);
-            team_mut(record, path).children.push(TeamRecord::new(
-                child_id,
-                subtask.title.clone(),
-                subtask.task.clone(),
+            set.spawn(run_team(
+                state.clone(),
+                oc.clone(),
+                cfg.clone(),
+                child_path,
                 depth + 1,
             ));
-            touch_save(record, run_dir)?;
-
-            let child_outcome = Box::pin(run_team(
-                record,
-                oc,
-                cfg,
-                ws,
-                run_dir,
-                root_task,
-                None,
-                &child_path,
-                depth + 1,
-            ))
-            .await?;
-
-            if !child_outcome.is_approved() {
-                let child_id = team_at(record, &child_path).team_id.clone();
-                let reason = match child_outcome {
-                    Outcome::Escalated { reason } => {
-                        format!("sub-team {child_id} escalated: {reason}")
-                    }
-                    Outcome::Approved => unreachable!("checked above"),
-                };
-                return finish_team(record, path, Outcome::Escalated { reason }, run_dir);
-            }
-
-            child_summaries.push(team_summary(record, &child_path));
         }
+        join_team_set(&state, &mut set).await?;
+
+        let mut child_freeze: Option<String> = None;
+        for index in 0..child_count {
+            let mut child_path = path.clone();
+            child_path.push(index);
+            let (child_id, child_branch, child_outcome) = snapshot(&state, |r| {
+                let child = team_at(r, &child_path);
+                (
+                    child.team_id.clone(),
+                    child.branch.clone(),
+                    child.outcome.clone(),
+                )
+            })
+            .await;
+
+            match child_outcome {
+                Some(Outcome::Approved) => {
+                    let message = format!("helm: merge sub-team {child_id}");
+                    if let Err(err) = team_ws.merge_branch(&child_branch, &message) {
+                        let reason = format!("merge into parent workspace failed: {err:#}");
+                        finish_team(
+                            &state,
+                            &child_path,
+                            Outcome::Frozen {
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await?;
+                        child_freeze =
+                            Some(format!("sub-team {child_id} could not be merged: {reason}"));
+                        break;
+                    }
+                }
+                Some(Outcome::Frozen { reason }) => {
+                    child_freeze = Some(format!("sub-team {child_id} frozen: {reason}"));
+                    break;
+                }
+                None => {
+                    let reason = format!("sub-team {child_id} ended without an outcome");
+                    finish_team(
+                        &state,
+                        &child_path,
+                        Outcome::Frozen {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?;
+                    child_freeze = Some(reason);
+                    break;
+                }
+            }
+        }
+
+        if let Some(reason) = child_freeze {
+            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+        }
+
+        child_summaries = snapshot(&state, |r| {
+            (0..child_count)
+                .map(|index| {
+                    let mut child_path = path.clone();
+                    child_path.push(index);
+                    team_summary(r, &child_path)
+                })
+                .collect()
+        })
+        .await;
     }
 
     // 3. Implement and review loop for this team.
-    if let Some(reason) = cost_limit_reached(record, cfg) {
-        return finish_team(record, path, Outcome::Escalated { reason }, run_dir);
-    }
     let implementer_session = oc
-        .new_session(AgentRole::Implementer)
+        .new_session(AgentRole::Implementer, team_ws.worktree())
         .await
         .with_context(|| format!("failed to create implementer session for team {team_id}"))?;
-    team_mut(record, path).implementer_session = Some(implementer_session.clone());
-    touch_save(record, run_dir)?;
+    update_state(&state, |s| {
+        team_mut(&mut s.record, &path).implementer_session = Some(implementer_session.clone());
+        Ok(())
+    })
+    .await?;
 
+    let run_dir = snapshot(&state, |r| r.run_dir.clone()).await;
     let checks_log_dir = run_dir.join("logs").join(format!("team-{team_id}"));
     let mut feedback = String::new();
     let mut past: Vec<Finding> = Vec::new();
 
     for round in 1..=cfg.limits.max_rounds {
-        if let Some(reason) = cost_limit_reached(record, cfg) {
-            return finish_team(record, path, Outcome::Escalated { reason }, run_dir);
+        if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
+            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
         }
 
-        team_mut(record, path).rounds.push(RoundRecord::new(round));
+        update_state(&state, |s| {
+            team_mut(&mut s.record, &path)
+                .rounds
+                .push(RoundRecord::new(round));
+            Ok(())
+        })
+        .await?;
 
         let prompt =
             handoff::implement_prompt(&team_task, &plan, &child_summaries, &feedback, &past);
@@ -363,59 +668,72 @@ async fn run_team(
             .turn(&implementer_session, &prompt)
             .await
             .with_context(|| format!("implementer turn failed for team {team_id} round {round}"))?;
-        record.totals.add(&usage);
-        {
-            let team = team_mut(record, path);
+        update_state(&state, |s| {
+            s.record.totals.add(&usage);
+            let team = team_mut(&mut s.record, &path);
             let rr = team.rounds.last_mut().expect("round just pushed");
             rr.implemented = Some(implemented.clone());
             rr.implementer_usage = Some(usage);
-        }
-        touch_save(record, run_dir)?;
+            Ok(())
+        })
+        .await?;
 
-        let commit = ws
+        let commit = team_ws
             .commit(round)
             .with_context(|| format!("failed to commit team {team_id} round {round}"))?;
-        team_mut(record, path)
-            .rounds
-            .last_mut()
-            .expect("round exists")
-            .commit = Some(commit);
-        touch_save(record, run_dir)?;
+        update_state(&state, |s| {
+            team_mut(&mut s.record, &path)
+                .rounds
+                .last_mut()
+                .expect("round exists")
+                .commit = Some(commit);
+            Ok(())
+        })
+        .await?;
 
-        let checks = ws
+        let checks = team_ws
             .run_checks(&cfg.checks.commands, round, &checks_log_dir)
             .await
             .with_context(|| format!("failed to run checks for team {team_id} round {round}"))?;
-        team_mut(record, path)
-            .rounds
-            .last_mut()
-            .expect("round exists")
-            .checks = Some(CheckSummary {
-            passed: checks.passed,
-            output: checks.output.clone(),
-        });
-        touch_save(record, run_dir)?;
+        update_state(&state, |s| {
+            team_mut(&mut s.record, &path)
+                .rounds
+                .last_mut()
+                .expect("round exists")
+                .checks = Some(CheckSummary {
+                passed: checks.passed,
+                output: checks.output.clone(),
+            });
+            Ok(())
+        })
+        .await?;
 
         if !checks.passed {
             feedback = checks.output;
             continue;
         }
 
-        if let Some(reason) = cost_limit_reached(record, cfg) {
-            return finish_team(record, path, Outcome::Escalated { reason }, run_dir);
+        if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
+            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
         }
 
-        let reviewer_session = oc.new_session(AgentRole::Reviewer).await.with_context(|| {
-            format!("failed to create reviewer session for team {team_id} round {round}")
-        })?;
-        team_mut(record, path)
-            .rounds
-            .last_mut()
-            .expect("round exists")
-            .reviewer_session = Some(reviewer_session.clone());
-        touch_save(record, run_dir)?;
+        let reviewer_session = oc
+            .new_session(AgentRole::Reviewer, team_ws.worktree())
+            .await
+            .with_context(|| {
+                format!("failed to create reviewer session for team {team_id} round {round}")
+            })?;
+        update_state(&state, |s| {
+            team_mut(&mut s.record, &path)
+                .rounds
+                .last_mut()
+                .expect("round exists")
+                .reviewer_session = Some(reviewer_session.clone());
+            Ok(())
+        })
+        .await?;
 
-        let diff = ws
+        let diff = team_ws
             .diff_from_base()
             .with_context(|| format!("failed to compute diff for team {team_id} round {round}"))?;
         let prompt = handoff::review_prompt(&team_task, &plan, &diff, &implemented, &past);
@@ -423,19 +741,20 @@ async fn run_team(
             .turn(&reviewer_session, &prompt)
             .await
             .with_context(|| format!("reviewer turn failed for team {team_id} round {round}"))?;
-        record.totals.add(&usage);
-        {
-            let rr = team_mut(record, path)
+        update_state(&state, |s| {
+            s.record.totals.add(&usage);
+            let rr = team_mut(&mut s.record, &path)
                 .rounds
                 .last_mut()
                 .expect("round exists");
             rr.review = Some(review.clone());
             rr.reviewer_usage = Some(usage);
-        }
-        touch_save(record, run_dir)?;
+            Ok(())
+        })
+        .await?;
 
         if review.is_approved() {
-            return finish_team(record, path, Outcome::Approved, run_dir);
+            return finish_team(&state, &path, Outcome::Approved).await;
         }
 
         feedback = handoff::render_findings(&review.findings);
@@ -446,7 +765,33 @@ async fn run_team(
         "max_rounds ({}) reached without approval for sub-team {team_id}",
         cfg.limits.max_rounds
     );
-    finish_team(record, path, Outcome::Escalated { reason }, run_dir)
+    finish_team(&state, &path, Outcome::Frozen { reason }).await
+}
+
+async fn join_team_set(state: &SharedState, set: &mut JoinSet<Result<Outcome>>) -> Result<()> {
+    let mut first_error: Option<anyhow::Error> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                request_stop(state, format!("sub-team error: {err:#}")).await;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            Err(join_err) => {
+                let err = anyhow!("sub-team task failed: {join_err}");
+                request_stop(state, format!("{err:#}")).await;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn team_summary(record: &RunRecord, path: &[usize]) -> String {
@@ -467,20 +812,138 @@ fn team_summary(record: &RunRecord, path: &[usize]) -> String {
     parts.join(" ")
 }
 
-fn finish_team(
-    record: &mut RunRecord,
-    path: &[usize],
-    outcome: Outcome,
-    run_dir: &Path,
-) -> Result<Outcome> {
-    team_mut(record, path).outcome = Some(outcome.clone());
-    touch_save(record, run_dir)?;
+fn collect_freeze_reports(record: &RunRecord) -> Vec<FreezeReport> {
+    let mut out = Vec::new();
+    for team in &record.teams {
+        collect_team_freeze(team, &mut out);
+    }
+    out
+}
+
+fn collect_team_freeze(team: &TeamRecord, out: &mut Vec<FreezeReport>) {
+    for child in &team.children {
+        collect_team_freeze(child, out);
+    }
+    if let Some(Outcome::Frozen { reason }) = &team.outcome {
+        let last_round = team.rounds.last();
+        out.push(FreezeReport {
+            team_id: team.team_id.clone(),
+            title: team.title.clone(),
+            task: team.task.clone(),
+            depth: team.depth,
+            reason: reason.clone(),
+            branch: team.branch.clone(),
+            worktree: team.worktree.clone(),
+            round: last_round.map(|r| r.round),
+            implemented_summary: last_round
+                .and_then(|r| r.implemented.as_ref().map(|d| d.summary.clone())),
+            findings: last_round
+                .and_then(|r| r.review.as_ref().map(|rev| rev.findings.clone()))
+                .unwrap_or_default(),
+            checks: last_round.and_then(|r| r.checks.clone()),
+        });
+    }
+}
+
+fn render_freeze_reports(reports: &[FreezeReport]) -> String {
+    if reports.is_empty() {
+        return "No frozen sub-teams were recorded.".to_string();
+    }
+    let mut out = String::new();
+    for report in reports {
+        out.push_str(&format!(
+            "## Sub-team {}: {} (depth {})\n\n",
+            report.team_id, report.title, report.depth
+        ));
+        out.push_str(&format!("- Reason: {}\n", report.reason));
+        out.push_str(&format!("- Branch: `{}`\n", report.branch));
+        out.push_str(&format!(
+            "- Worktree preserved at: `{}`\n",
+            report.worktree.display()
+        ));
+        if let Some(round) = report.round {
+            out.push_str(&format!("- Last completed round: {round}\n"));
+        }
+        if let Some(summary) = &report.implemented_summary {
+            out.push_str(&format!("- Last implementer summary: {summary}\n"));
+        }
+        out.push_str("\n### Assigned task\n\n");
+        out.push_str(&report.task);
+        out.push_str("\n\n### Reviewer findings\n\n");
+        out.push_str(&handoff::render_findings(&report.findings));
+        out.push_str("\n\n");
+        if let Some(checks) = &report.checks {
+            out.push_str(&format!(
+                "### Last checks ({})\n\n```\n{}\n```\n\n",
+                if checks.passed { "passed" } else { "failed" },
+                excerpt(&checks.output, 4000)
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn excerpt(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("…[truncated]");
+    }
+    out
+}
+
+async fn finish_team(state: &SharedState, path: &[usize], outcome: Outcome) -> Result<Outcome> {
+    let frozen = match &outcome {
+        Outcome::Frozen { reason } => Some(reason.clone()),
+        Outcome::Approved => None,
+    };
+    update_state(state, |s| {
+        team_mut(&mut s.record, path).outcome = Some(outcome.clone());
+        Ok(())
+    })
+    .await?;
+    if let Some(reason) = frozen {
+        request_stop(state, reason).await;
+    }
     Ok(outcome)
 }
 
-fn touch_save(record: &mut RunRecord, run_dir: &Path) -> Result<()> {
-    record.updated_at_ms = now_ms();
-    save_run(run_dir, record)
+async fn request_stop(state: &SharedState, reason: String) {
+    let mut guard = state.lock().await;
+    if guard.stop.is_none() {
+        guard.stop = Some(reason);
+    }
+}
+
+async fn stop_or_cost_reason(state: &SharedState, cfg: &Config) -> Option<String> {
+    let guard = state.lock().await;
+    if let Some(reason) = &guard.stop {
+        return Some(format!("run stopped: {reason}"));
+    }
+    if guard.record.totals.cost_usd >= cfg.limits.max_usd {
+        return Some(format!(
+            "max_usd ({:.4}) reached (spent ${:.4})",
+            cfg.limits.max_usd, guard.record.totals.cost_usd
+        ));
+    }
+    None
+}
+
+async fn update_state<F>(state: &SharedState, f: F) -> Result<()>
+where
+    F: FnOnce(&mut RunState) -> Result<()>,
+{
+    let mut guard = state.lock().await;
+    f(&mut guard)?;
+    guard.record.updated_at_ms = now_ms();
+    save_run(&guard.run_dir, &guard.record)
+}
+
+async fn snapshot<T, F>(state: &SharedState, f: F) -> T
+where
+    F: FnOnce(&RunRecord) -> T,
+{
+    let guard = state.lock().await;
+    f(&guard.record)
 }
 
 fn team_at<'a>(record: &'a RunRecord, path: &[usize]) -> &'a TeamRecord {
@@ -499,17 +962,6 @@ fn team_mut<'a>(record: &'a mut RunRecord, path: &[usize]) -> &'a mut TeamRecord
         team = &mut team.children[index];
     }
     team
-}
-
-fn cost_limit_reached(record: &RunRecord, cfg: &Config) -> Option<String> {
-    if record.totals.cost_usd >= cfg.limits.max_usd {
-        Some(format!(
-            "max_usd ({:.4}) reached (spent ${:.4})",
-            cfg.limits.max_usd, record.totals.cost_usd
-        ))
-    } else {
-        None
-    }
 }
 
 fn helm_runs_dir() -> Result<PathBuf> {
@@ -541,17 +993,63 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    fn sample_limits() -> Limits {
+        Limits {
+            max_rounds: 1,
+            max_usd: 1.0,
+            max_depth: 2,
+        }
+    }
+
+    fn sample_run(run_dir: &Path, teams: Vec<TeamRecord>) -> RunRecord {
+        RunRecord {
+            run_id: "run-test".into(),
+            task: "do it".into(),
+            plan_doc: None,
+            repo: PathBuf::from("/tmp/repo"),
+            run_dir: run_dir.to_path_buf(),
+            worktree: run_dir.join("worktree"),
+            base_commit: "abc".into(),
+            branch: "helm/run-test".into(),
+            limits: sample_limits(),
+            main_session: Some("ses_main".into()),
+            main_plan: None,
+            main_usage: None,
+            main_report: None,
+            main_report_usage: None,
+            main_report_error: None,
+            freeze_reports: Vec::new(),
+            teams,
+            totals: Usage::default(),
+            outcome: None,
+            started_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    fn sample_team(id: &str, depth: u32) -> TeamRecord {
+        TeamRecord::new(
+            id.into(),
+            "title".into(),
+            "task".into(),
+            depth,
+            PathBuf::from(format!("/tmp/teams/{id}/worktree")),
+            format!("helm-team/run-test/{id}"),
+            "abc".into(),
+        )
+    }
+
     #[test]
     fn outcome_serializes_with_status_tag() {
         let approved = serde_json::to_value(Outcome::Approved).unwrap();
         assert_eq!(approved["status"], "approved");
 
-        let escalated = serde_json::to_value(Outcome::Escalated {
+        let frozen = serde_json::to_value(Outcome::Frozen {
             reason: "max rounds".into(),
         })
         .unwrap();
-        assert_eq!(escalated["status"], "escalated");
-        assert_eq!(escalated["reason"], "max rounds");
+        assert_eq!(frozen["status"], "frozen");
+        assert_eq!(frozen["reason"], "max rounds");
     }
 
     #[test]
@@ -582,29 +1080,7 @@ mod tests {
     #[test]
     fn save_run_writes_valid_json_to_run_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let record = RunRecord {
-            run_id: "run-test".into(),
-            task: "do it".into(),
-            plan_doc: None,
-            repo: PathBuf::from("/tmp/repo"),
-            run_dir: dir.path().to_path_buf(),
-            worktree: dir.path().join("worktree"),
-            base_commit: "abc".into(),
-            branch: "helm/run-test".into(),
-            limits: Limits {
-                max_rounds: 1,
-                max_usd: 1.0,
-                max_depth: 2,
-            },
-            main_session: Some("ses_main".into()),
-            main_plan: None,
-            main_usage: None,
-            teams: Vec::new(),
-            totals: Usage::default(),
-            outcome: None,
-            started_at_ms: 1,
-            updated_at_ms: 1,
-        };
+        let record = sample_run(dir.path(), Vec::new());
         save_run(dir.path(), &record).unwrap();
         let parsed: RunRecord =
             serde_json::from_str(&fs::read_to_string(dir.path().join("run.json")).unwrap())
@@ -616,43 +1092,31 @@ mod tests {
 
     #[test]
     fn team_paths_resolve_for_nested_teams() {
-        let mut record = RunRecord {
-            run_id: "r".into(),
-            task: "t".into(),
-            plan_doc: None,
-            repo: PathBuf::new(),
-            run_dir: PathBuf::new(),
-            worktree: PathBuf::new(),
-            base_commit: "abc".into(),
-            branch: "b".into(),
-            limits: Limits {
-                max_rounds: 1,
-                max_usd: 1.0,
-                max_depth: 2,
-            },
-            main_session: None,
-            main_plan: None,
-            main_usage: None,
-            teams: vec![TeamRecord::new("1".into(), "root".into(), "do".into(), 0)],
-            totals: Usage::default(),
-            outcome: None,
-            started_at_ms: 1,
-            updated_at_ms: 1,
-        };
-        record.teams[0].children.push(TeamRecord::new(
-            "1.1".into(),
-            "child".into(),
-            "do child".into(),
-            1,
-        ));
-        record.teams[0].children[0].children.push(TeamRecord::new(
-            "1.1.1".into(),
-            "grandchild".into(),
-            "do grandchild".into(),
-            2,
-        ));
+        let mut record = sample_run(Path::new("/tmp/r"), vec![sample_team("1", 0)]);
+        record.teams[0].children.push(sample_team("1.1", 1));
+        record.teams[0].children[0]
+            .children
+            .push(sample_team("1.1.1", 2));
         assert_eq!(team_at(&record, &[0, 0, 0]).team_id, "1.1.1");
         team_mut(&mut record, &[0, 0]).title = "renamed".into();
         assert_eq!(team_at(&record, &[0, 0]).title, "renamed");
+    }
+
+    #[test]
+    fn freeze_reports_walk_nested_teams() {
+        let mut root = sample_team("1", 0);
+        root.outcome = Some(Outcome::Approved);
+        let mut child = sample_team("1.1", 1);
+        child.outcome = Some(Outcome::Frozen {
+            reason: "max_rounds reached".into(),
+        });
+        root.children.push(child);
+        let record = sample_run(Path::new("/tmp/r"), vec![root]);
+        let reports = collect_freeze_reports(&record);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].team_id, "1.1");
+        let md = render_freeze_reports(&reports);
+        assert!(md.contains("max_rounds reached"));
+        assert!(md.contains("helm-team/run-test/1.1"));
     }
 }

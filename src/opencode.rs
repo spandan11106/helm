@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
@@ -72,9 +73,8 @@ pub struct Opencode {
     client: Client,
     base: String,
     password: String,
-    worktree: PathBuf,
     cfg: Config,
-    _child: Child,
+    _child: StdMutex<Child>,
 }
 
 impl Opencode {
@@ -149,9 +149,8 @@ impl Opencode {
             client,
             base,
             password,
-            worktree: worktree.to_path_buf(),
             cfg: cfg.clone(),
-            _child: child,
+            _child: StdMutex::new(child),
         };
 
         let info_deadline = Instant::now() + Duration::from_secs(10);
@@ -208,7 +207,7 @@ impl Opencode {
         Ok(resp)
     }
 
-    pub async fn new_session(&self, role: AgentRole) -> Result<String> {
+    pub async fn new_session(&self, role: AgentRole, directory: &Path) -> Result<String> {
         let (provider_id, model_id) = role.role_config(&self.cfg).split_model()?;
         let body = serde_json::json!({
             "agent": role.agent_id(),
@@ -217,7 +216,7 @@ impl Opencode {
                 "id": model_id,
             },
             "location": {
-                "directory": self.worktree,
+                "directory": directory,
             },
         });
         let req = self
