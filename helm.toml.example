@@ -7,7 +7,9 @@ turn_timeout_secs = 900
 # Escalate to a role's escalation_model after this many failed rounds (checks
 # failed or reviewer found blocking issues). Round 1 always uses cheap models.
 escalate_after_failed_rounds = 1
-# Fast-path approval gate: skip reviewer when checks pass and diff is small.
+# Fast path is on by default: single-team tasks skip the planner and let the
+# implementer plan inline; reviewer is skipped only for small passing diffs.
+fast_path = true
 fast_path_max_files = 5
 fast_path_max_changed_lines = 250
 

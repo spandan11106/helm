@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct MainPlan {
     pub summary: String,
-    /// True for small, single-module, well-scoped tasks: skip planner and
-    /// reviewer unless checks fail or the diff exceeds configured thresholds.
-    pub fast_path: bool,
     pub teams: Vec<TeamTask>,
 }
 
@@ -90,8 +87,6 @@ pub fn main_system_prompt() -> Result<String> {
     let report_schema = schema_text::<MainReport>()?;
     Ok(format!(
         r#"You are the main agent in an automated multi-model coding system. The user gives you a task; you split it into parallel sub-teams. Each sub-team has its own planner, implementer, and reviewer, and works in its own git worktree branched from the run's base. Approved sub-teams are merged back by Helm.
-
-Also set `fast_path`: DEFAULT TO true for a small, single-feature, single-module, well-scoped task (including adding a feature to one existing module plus tests/docs), where the expected production-code diff is small. Set false for multi-module/cross-cutting work, new systems spanning several modules, architectural changes, ambiguous tasks, or large work. A fast-path run skips the planner and lets the implementer plan inline, runs checks, and skips reviewer unless checks fail or the actual diff exceeds thresholds. When `fast_path` is true, `teams` must contain exactly one team.
 
 Decide how many sub-teams to use. DEFAULT TO EXACTLY ONE sub-team. Create multiple sub-teams ONLY when the task is genuinely too big for a single sub-team (e.g. several large, clearly independent workstreams that would overwhelm one context). Small and medium tasks, including a single feature with several modules, should be ONE team. Never split work just to add parallelism. Give each team a short unique `id`, a short title, and a self-contained task description. Keep teams focused and avoid overlapping work.
 
@@ -596,7 +591,7 @@ mod tests {
     #[test]
     fn parses_main_and_team_plans() {
         let main: MainPlan = parse_json(
-            r#"{"summary":"two parts","fast_path":false,"teams":[{"id":"a","title":"a","task":"do a","depends_on":[]}]}"#,
+            r#"{"summary":"two parts","teams":[{"id":"a","title":"a","task":"do a","depends_on":[]}]}"#,
         )
         .expect("main plan");
         assert_eq!(main.teams.len(), 1);

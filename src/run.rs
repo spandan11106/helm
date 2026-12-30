@@ -313,7 +313,7 @@ async fn run_loop(
 
     // Run top-level teams as a dependency-aware DAG in waves: independent teams
     // run in parallel; dependent teams branch from the merged parent afterwards.
-    let fast_path = main_plan.fast_path && main_plan.teams.len() == 1;
+    let fast_path = cfg.limits.fast_path && main_plan.teams.len() == 1;
     let first_frozen = run_sibling_teams(
         state.clone(),
         oc.clone(),
@@ -1523,6 +1523,7 @@ mod tests {
             max_parallel_turns: 4,
             turn_timeout_secs: 900,
             escalate_after_failed_rounds: 1,
+            fast_path: true,
             fast_path_max_files: 5,
             fast_path_max_changed_lines: 250,
         }

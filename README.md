@@ -51,6 +51,7 @@ max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
 escalate_after_failed_rounds = 1
+fast_path = true
 fast_path_max_files = 5
 fast_path_max_changed_lines = 250
 

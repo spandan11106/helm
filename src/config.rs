@@ -24,6 +24,8 @@ pub struct Limits {
     pub turn_timeout_secs: u64,
     #[serde(default = "default_escalate_after_failed_rounds")]
     pub escalate_after_failed_rounds: u32,
+    #[serde(default = "default_fast_path")]
+    pub fast_path: bool,
     #[serde(default = "default_fast_path_max_files")]
     pub fast_path_max_files: u32,
     #[serde(default = "default_fast_path_max_changed_lines")]
@@ -48,6 +50,10 @@ fn default_turn_timeout_secs() -> u64 {
 
 fn default_escalate_after_failed_rounds() -> u32 {
     1
+}
+
+fn default_fast_path() -> bool {
+    true
 }
 
 fn default_fast_path_max_files() -> u32 {
@@ -193,6 +199,7 @@ max_teams = 12
 max_parallel_turns = 4
 turn_timeout_secs = 900
 escalate_after_failed_rounds = 1
+fast_path = true
 fast_path_max_files = 5
 fast_path_max_changed_lines = 250
 
@@ -233,8 +240,8 @@ commands = ["cargo build", "cargo test"]
         assert_eq!(cfg.limits.max_parallel_turns, 4);
         assert_eq!(cfg.limits.turn_timeout_secs, 900);
         assert_eq!(cfg.limits.escalate_after_failed_rounds, 1);
-        assert_eq!(cfg.limits.fast_path_max_files, 5);
-        assert_eq!(cfg.limits.fast_path_max_changed_lines, 250);
+        assert!(cfg.limits.fast_path);
+        assert!(cfg.limits.fast_path);
         assert_eq!(cfg.limits.fast_path_max_files, 5);
         assert_eq!(cfg.limits.fast_path_max_changed_lines, 250);
         assert_eq!(cfg.checks.commands.len(), 2);
