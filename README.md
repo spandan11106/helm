@@ -126,6 +126,55 @@ parent, and teams that declare `depends_on` sibling ids start afterward from
 the updated merged commit. Each sub-team's planner can optionally delegate
 further dependency-aware parallel sub-sub-teams, up to `limits.max_depth`.
 
+## Benchmark
+
+Benchmark task: add an event-driven Notification & Audit Logging system
+(`events`, `audit`, `notifications`, app integration, tests) to a small
+dependency-free Node.js `users`/`orders` REST API. Both setups started from the
+same base commit and received the same prompt.
+
+- **Single strong agent:** one `opencode run` session on
+  `deepseek/deepseek-v4-pro`.
+- **Helm:** main and escalation models on `deepseek/deepseek-v4-pro`; planner,
+  implementer, reviewer, and triage on `deepseek/deepseek-flash`;
+  `max_rounds = 4`, `max_depth = 2`, escalation after failed rounds.
+
+### Final Task 1 result
+
+| Metric | Single strong agent | Helm |
+|---|---:|---:|
+| Total cost | $0.09699 | **$0.05620** (−42%) |
+| Wall-clock time | 204.7s | **134.2s** (−35%) |
+| High-tier model spend | 100% | **56.4%** (main; rest Flash) |
+| Tests | 18/18 pass | **23/23 pass** |
+| Outcome | approved | approved |
+| Files changed | 19 files, +562/−6 | 18 files, +842/−6 |
+| Docs | README updated | README unchanged |
+
+Helm final-run cost breakdown:
+
+| Role | Cost | Share |
+|---|---:|---:|
+| main (`v4-pro`) | $0.0317 | 56.4% |
+| planner (`flash`) | $0.0087 | 15.5% |
+| implementer (`flash`) | $0.0098 | 17.4% |
+| reviewer (`flash`) | $0.0060 | 10.7% |
+| triage | $0.0000 | 0% |
+
+### Iterations
+
+| Run | Changes | Outcome | Cost | Time | Notes |
+|---|---|---|---:|---:|---|
+| 1 | First parallel teams, no dependency scheduling | Frozen | $0.28884 | 459.2s | Integration team ran in parallel with the module teams it depended on. It consumed **77.8%** of cost; one stuck round cost **53.4%** after escalation. The main agent's freeze report correctly diagnosed the dependency ordering bug. |
+| 2 | Dependency-wave scheduling | Approved | $0.10909 | 242.1s | 5 teams; integration/test teams branched from merged upstream commits; 39 tests passed. |
+| 3 | Default to one sub-team, failure-based escalation, cheap triage before main | Approved | **$0.05620** | **134.2s** | Main created 1 team; one cheap implement/review round; 23 tests passed. Triage path was not needed. |
+
+Benchmark branches and logs are kept in the workspace's `../test/` directory.
+The Task 2 bonus round (adding a retrying `WebhookChannel` and
+`notification.failed` audit event) has not been run yet; the triage recovery
+path is implemented and covered indirectly but was not exercised live in these
+runs.
+
 ## Run state
 
 Run state is stored outside the repository under `~/.helm`:
