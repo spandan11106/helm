@@ -272,6 +272,13 @@ impl Workspace {
             .with_context(|| format!("failed to diff from base {}", self.base_commit))
     }
 
+    /// `git diff --no-color <from>..<to>` for incremental reviews.
+    pub fn diff_range(&self, from: &str, to: &str) -> Result<String> {
+        let range = format!("{from}..{to}");
+        git(&self.worktree, &["diff", "--no-color", &range])
+            .with_context(|| format!("failed to diff range {range}"))
+    }
+
     /// Merge `branch` into this workspace's currently checked-out branch with a
     /// `--no-ff` merge commit authored as `helm`.
     ///
@@ -386,6 +393,19 @@ mod tests {
             "diff should remove old line:\n{diff}"
         );
         assert!(diff.contains("+two"), "diff should add new line:\n{diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn diff_range_shows_only_changes_between_commits() -> Result<()> {
+        let (_tmp, _repo, ws) = setup()?;
+        fs::write(ws.worktree().join("a.txt"), "a\n")?;
+        let first = ws.commit(1)?;
+        fs::write(ws.worktree().join("b.txt"), "b\n")?;
+        let second = ws.commit(2)?;
+        let diff = ws.diff_range(&first, &second)?;
+        assert!(diff.contains("b.txt"), "{diff}");
+        assert!(!diff.contains("a.txt"), "{diff}");
         Ok(())
     }
 

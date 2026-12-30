@@ -14,12 +14,35 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Limits {
     pub max_rounds: u32,
-    pub max_usd: f64,
     #[serde(default = "default_max_depth")]
     pub max_depth: u32,
+    #[serde(default = "default_max_teams")]
+    pub max_teams: u32,
+    #[serde(default = "default_max_parallel_turns")]
+    pub max_parallel_turns: u32,
+    #[serde(default = "default_turn_timeout_secs")]
+    pub turn_timeout_secs: u64,
+    #[serde(default = "default_escalate_after_round")]
+    pub escalate_after_round: u32,
 }
 
 fn default_max_depth() -> u32 {
+    2
+}
+
+fn default_max_teams() -> u32 {
+    12
+}
+
+fn default_max_parallel_turns() -> u32 {
+    4
+}
+
+fn default_turn_timeout_secs() -> u64 {
+    900
+}
+
+fn default_escalate_after_round() -> u32 {
     2
 }
 
@@ -34,6 +57,12 @@ pub struct Roles {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Role {
     pub model: String,
+    /// Stronger model used once `limits.escalate_after_round` is reached.
+    #[serde(default)]
+    pub escalation_model: Option<String>,
+    /// OpenCode agent step limit (`steps`); role-specific defaults are used when absent.
+    #[serde(default)]
+    pub steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -45,17 +74,25 @@ impl Role {
     /// Split at the FIRST '/' into (provider_id, model_id).
     /// Errors if '/' is missing, or either side is empty/whitespace.
     pub fn split_model(&self) -> Result<(String, String)> {
-        let Some((provider, model)) = self.model.split_once('/') else {
-            bail!(
-                "model {:?} must be of the form \"provider/model\"",
-                self.model
-            );
-        };
-        if provider.trim().is_empty() || model.trim().is_empty() {
-            bail!("model {:?} has an empty provider or model id", self.model);
-        }
-        Ok((provider.to_string(), model.to_string()))
+        split_model_str(&self.model)
     }
+
+    pub fn split_escalation_model(&self) -> Result<Option<(String, String)>> {
+        self.escalation_model
+            .as_deref()
+            .map(split_model_str)
+            .transpose()
+    }
+}
+
+fn split_model_str(model: &str) -> Result<(String, String)> {
+    let Some((provider, model_id)) = model.split_once('/') else {
+        bail!("model {model:?} must be of the form \"provider/model\"");
+    };
+    if provider.trim().is_empty() || model_id.trim().is_empty() {
+        bail!("model {model:?} has an empty provider or model id");
+    }
+    Ok((provider.to_string(), model_id.to_string()))
 }
 
 impl Config {
@@ -71,18 +108,35 @@ impl Config {
         Ok(config)
     }
 
-    /// Validate limits, role models and checks.
+    /// Validate limits, role models, escalation models, steps and checks.
     pub fn validate(&self) -> Result<()> {
         if self.limits.max_rounds == 0 {
             bail!("limits.max_rounds must be > 0");
         }
-        if !self.limits.max_usd.is_finite() || self.limits.max_usd <= 0.0 {
-            bail!("limits.max_usd must be finite and > 0");
+        if self.limits.max_teams == 0 {
+            bail!("limits.max_teams must be > 0");
         }
-        self.roles.main.split_model()?;
-        self.roles.planner.split_model()?;
-        self.roles.implementer.split_model()?;
-        self.roles.reviewer.split_model()?;
+        if self.limits.max_parallel_turns == 0 {
+            bail!("limits.max_parallel_turns must be > 0");
+        }
+        if self.limits.turn_timeout_secs == 0 {
+            bail!("limits.turn_timeout_secs must be > 0");
+        }
+        if self.limits.escalate_after_round == 0 {
+            bail!("limits.escalate_after_round must be > 0");
+        }
+        for role in [
+            &self.roles.main,
+            &self.roles.planner,
+            &self.roles.implementer,
+            &self.roles.reviewer,
+        ] {
+            role.split_model()?;
+            role.split_escalation_model()?;
+            if matches!(role.steps, Some(0)) {
+                bail!("role steps must be > 0 when set");
+            }
+        }
         if self.checks.commands.is_empty() {
             bail!("checks.commands must not be empty");
         }
@@ -103,8 +157,10 @@ mod tests {
     const VALID: &str = r#"
 [limits]
 max_rounds = 3
-max_usd = 2.0
-max_depth = 2
+max_teams = 12
+max_parallel_turns = 4
+turn_timeout_secs = 900
+escalate_after_round = 2
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -114,6 +170,8 @@ model = "deepseek/deepseek-v4-pro"
 
 [roles.implementer]
 model = "deepseek/deepseek-flash"
+escalation_model = "deepseek/deepseek-v4-pro"
+steps = 30
 
 [roles.reviewer]
 model = "deepseek/deepseek-v4-pro"
@@ -133,18 +191,47 @@ commands = ["cargo build", "cargo test"]
         let f = write_temp(VALID);
         let cfg = Config::load(f.path()).expect("valid config loads");
         assert_eq!(cfg.limits.max_rounds, 3);
-        assert_eq!(cfg.limits.max_usd, 2.0);
         assert_eq!(cfg.limits.max_depth, 2);
+        assert_eq!(cfg.limits.max_teams, 12);
+        assert_eq!(cfg.limits.max_parallel_turns, 4);
+        assert_eq!(cfg.limits.turn_timeout_secs, 900);
+        assert_eq!(cfg.limits.escalate_after_round, 2);
         assert_eq!(cfg.checks.commands.len(), 2);
         let (p, m) = cfg.roles.implementer.split_model().expect("split");
         assert_eq!((p.as_str(), m.as_str()), ("deepseek", "deepseek-flash"));
+        assert_eq!(cfg.roles.implementer.steps, Some(30));
+        assert!(
+            cfg.roles
+                .implementer
+                .split_escalation_model()
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
-    fn max_depth_defaults_when_omitted() {
-        let without_depth = VALID.replace("max_depth = 2\n", "");
-        let cfg: Config = toml::from_str(&without_depth).expect("parse");
+    fn limits_default_when_omitted() {
+        let minimal = r#"
+[limits]
+max_rounds = 3
+[roles.main]
+model = "a/b"
+[roles.planner]
+model = "a/b"
+[roles.implementer]
+model = "a/b"
+[roles.reviewer]
+model = "a/b"
+[checks]
+commands = ["true"]
+"#;
+        let cfg: Config = toml::from_str(minimal).expect("parse");
+        cfg.validate().expect("valid");
         assert_eq!(cfg.limits.max_depth, 2);
+        assert_eq!(cfg.limits.max_teams, 12);
+        assert_eq!(cfg.limits.max_parallel_turns, 4);
+        assert_eq!(cfg.limits.turn_timeout_secs, 900);
+        assert_eq!(cfg.limits.escalate_after_round, 2);
     }
 
     #[test]
@@ -157,9 +244,19 @@ commands = ["cargo build", "cargo test"]
     }
 
     #[test]
+    fn invalid_escalation_model_fails() {
+        let cfg: Config = toml::from_str(VALID).expect("parse");
+        let mut bad = cfg;
+        bad.roles.implementer.escalation_model = Some("broken".into());
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
     fn empty_or_blank_side_fails_split() {
         let mut role = Role {
             model: "/model".into(),
+            escalation_model: None,
+            steps: None,
         };
         assert!(role.split_model().is_err());
         role.model = "provider/".into();
@@ -187,20 +284,22 @@ commands = ["cargo build", "cargo test"]
     }
 
     #[test]
-    fn zero_max_rounds_fails() {
-        let cfg: Config = toml::from_str(VALID).expect("parse");
-        let mut bad = cfg;
-        bad.limits.max_rounds = 0;
-        assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn non_positive_max_usd_fails() {
+    fn zero_limits_fail() {
         let cfg: Config = toml::from_str(VALID).expect("parse");
         let mut bad = cfg.clone();
-        bad.limits.max_usd = 0.0;
+        bad.limits.max_rounds = 0;
         assert!(bad.validate().is_err());
-        bad.limits.max_usd = -1.0;
+        let mut bad = cfg.clone();
+        bad.limits.max_teams = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = cfg.clone();
+        bad.limits.max_parallel_turns = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = cfg.clone();
+        bad.limits.turn_timeout_secs = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = cfg;
+        bad.limits.escalate_after_round = 0;
         assert!(bad.validate().is_err());
     }
 

@@ -2,6 +2,7 @@ mod config;
 mod handoff;
 mod opencode;
 mod run;
+mod stats;
 mod workspace;
 
 use clap::{Parser, Subcommand};
@@ -24,6 +25,11 @@ enum Command {
         /// Optional plan document; the main agent splits it into sub-teams
         #[arg(long, value_name = "FILE")]
         plan: Option<PathBuf>,
+    },
+    /// Show cost and token usage broken down by role and team
+    Stats {
+        /// Run id under ~/.helm/runs, or a path to run.json
+        run_ref: String,
     },
 }
 
@@ -69,5 +75,12 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::Stats { run_ref } => match stats::print_stats(&run_ref) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("helm: {err:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

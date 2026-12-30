@@ -4,15 +4,17 @@ use crate::handoff::{
 };
 use crate::opencode::{AgentRole, Opencode, Usage};
 use crate::workspace::Workspace;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -160,6 +162,8 @@ struct RunState {
     record: RunRecord,
     run_dir: PathBuf,
     stop: Option<String>,
+    active_sessions: HashSet<String>,
+    turn_limiter: Arc<Semaphore>,
 }
 
 type SharedState = Arc<Mutex<RunState>>;
@@ -202,10 +206,13 @@ pub async fn execute(repo: &Path, task: &str, plan_doc: Option<&str>) -> Result<
         updated_at_ms: now,
     };
 
+    let turn_limiter = Arc::new(Semaphore::new(cfg.limits.max_parallel_turns.max(1) as usize));
     let state: SharedState = Arc::new(Mutex::new(RunState {
         record,
         run_dir: run_dir.clone(),
         stop: None,
+        active_sessions: HashSet::new(),
+        turn_limiter,
     }));
     {
         let guard = state.lock().await;
@@ -268,8 +275,10 @@ async fn run_loop(
     })
     .await?;
 
-    if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
-        return Ok(Outcome::Frozen { reason });
+    if let Some(reason) = stop_reason(&state).await {
+        return Ok(Outcome::Frozen {
+            reason: format!("run stopped: {reason}"),
+        });
     }
 
     let prompt = handoff::main_prompt(&task, plan_doc.as_deref());
@@ -297,6 +306,15 @@ async fn run_loop(
         .head()
         .context("failed to resolve root workspace HEAD")?;
     let team_count = main_plan.teams.len();
+    let existing_teams = snapshot(&state, count_teams).await;
+    if existing_teams + team_count > cfg.limits.max_teams as usize {
+        return Ok(Outcome::Frozen {
+            reason: format!(
+                "main agent requested {team_count} top-level sub-teams, exceeding max_teams ({})",
+                cfg.limits.max_teams
+            ),
+        });
+    }
     update_state(&state, |s| {
         for (index, team_task) in main_plan.teams.iter().enumerate() {
             let team_id = format!("{}", index + 1);
@@ -355,6 +373,7 @@ async fn run_loop(
                         Outcome::Frozen {
                             reason: reason.clone(),
                         },
+                        &oc,
                     )
                     .await?;
                     if first_frozen.is_none() {
@@ -375,6 +394,7 @@ async fn run_loop(
                     Outcome::Frozen {
                         reason: reason.clone(),
                     },
+                    &oc,
                 )
                 .await?;
                 if first_frozen.is_none() {
@@ -395,35 +415,25 @@ async fn run_loop(
     })
     .await?;
 
-    // Report frozen sub-teams back to the main agent, unless the USD limit has
-    // already been reached.
-    let cost_blocked = snapshot(&state, |r| r.totals.cost_usd >= cfg.limits.max_usd).await;
-    if cost_blocked {
-        update_state(&state, |s| {
-            s.record.main_report_error = Some("skipped main report: max_usd reached".to_string());
-            Ok(())
-        })
-        .await?;
-    } else {
-        let report_markdown = render_freeze_reports(&reports);
-        let prompt = handoff::main_freeze_prompt(&report_markdown);
-        match oc.turn::<MainReport>(&main_session, &prompt).await {
-            Ok((report, usage)) => {
-                update_state(&state, |s| {
-                    s.record.totals.add(&usage);
-                    s.record.main_report = Some(report);
-                    s.record.main_report_usage = Some(usage);
-                    Ok(())
-                })
-                .await?;
-            }
-            Err(err) => {
-                update_state(&state, |s| {
-                    s.record.main_report_error = Some(format!("{err:#}"));
-                    Ok(())
-                })
-                .await?;
-            }
+    // Report frozen sub-teams back to the main agent.
+    let report_markdown = render_freeze_reports(&reports);
+    let prompt = handoff::main_freeze_prompt(&report_markdown);
+    match oc.turn::<MainReport>(&main_session, &prompt).await {
+        Ok((report, usage)) => {
+            update_state(&state, |s| {
+                s.record.totals.add(&usage);
+                s.record.main_report = Some(report);
+                s.record.main_report_usage = Some(usage);
+                Ok(())
+            })
+            .await?;
+        }
+        Err(err) => {
+            update_state(&state, |s| {
+                s.record.main_report_error = Some(format!("{err:#}"));
+                Ok(())
+            })
+            .await?;
         }
     }
 
@@ -455,14 +465,13 @@ async fn run_team_inner(
     path: Vec<usize>,
     depth: u32,
 ) -> Result<Outcome> {
-    let (repo, run_id, root_task, plan_doc, team_id, team_task, worktree, branch, base_commit) =
+    let (repo, run_id, root_task, team_id, team_task, worktree, branch, base_commit) =
         snapshot(&state, |r| {
             let team = team_at(r, &path);
             (
                 r.repo.clone(),
                 r.run_id.clone(),
                 r.task.clone(),
-                r.plan_doc.clone(),
                 team.team_id.clone(),
                 TeamTask {
                     title: team.title.clone(),
@@ -475,15 +484,23 @@ async fn run_team_inner(
         })
         .await;
 
-    if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
-        return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+    if let Some(reason) = stop_reason(&state).await {
+        return finish_team(
+            &state,
+            &path,
+            Outcome::Frozen {
+                reason: format!("run stopped: {reason}"),
+            },
+            &oc,
+        )
+        .await;
     }
 
     let team_ws = match Workspace::create_from(&repo, &worktree, &branch, &base_commit) {
         Ok(ws) => ws,
         Err(err) => {
             let reason = format!("failed to create team worktree: {err:#}");
-            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
         }
     };
 
@@ -498,17 +515,20 @@ async fn run_team_inner(
     })
     .await?;
 
-    let prompt = handoff::planner_prompt(
-        &root_task,
-        &team_task,
-        plan_doc.as_deref(),
-        depth,
-        cfg.limits.max_depth,
-    );
-    let (plan, usage): (TeamPlan, Usage) = oc
-        .turn(&planner_session, &prompt)
-        .await
-        .with_context(|| format!("planner turn failed for team {team_id}"))?;
+    let prompt = handoff::planner_prompt(&root_task, &team_task, depth, cfg.limits.max_depth);
+    let (plan, usage): (TeamPlan, Usage) = match team_turn::<TeamPlan>(
+        &state,
+        &oc,
+        &path,
+        &planner_session,
+        &prompt,
+        &format!("planner turn for team {team_id}"),
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(outcome) => return Ok(outcome),
+    };
     update_state(&state, |s| {
         s.record.totals.add(&usage);
         let team = team_mut(&mut s.record, &path);
@@ -530,6 +550,14 @@ async fn run_team_inner(
         let child_count = plan.subtasks.len();
         let parent_id = team_id.clone();
         let run_dir = snapshot(&state, |r| r.run_dir.clone()).await;
+        let existing_teams = snapshot(&state, count_teams).await;
+        if existing_teams + child_count > cfg.limits.max_teams as usize {
+            let reason = format!(
+                "planner requested {child_count} sub-sub-teams for {parent_id}, exceeding max_teams ({})",
+                cfg.limits.max_teams
+            );
+            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+        }
         update_state(&state, |s| {
             for (index, subtask) in plan.subtasks.iter().enumerate() {
                 let child_id = format!("{parent_id}.{}", index + 1);
@@ -590,6 +618,7 @@ async fn run_team_inner(
                             Outcome::Frozen {
                                 reason: reason.clone(),
                             },
+                            &oc,
                         )
                         .await?;
                         child_freeze =
@@ -609,6 +638,7 @@ async fn run_team_inner(
                         Outcome::Frozen {
                             reason: reason.clone(),
                         },
+                        &oc,
                     )
                     .await?;
                     child_freeze = Some(reason);
@@ -618,7 +648,7 @@ async fn run_team_inner(
         }
 
         if let Some(reason) = child_freeze {
-            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
         }
 
         child_summaries = snapshot(&state, |r| {
@@ -634,6 +664,17 @@ async fn run_team_inner(
     }
 
     // 3. Implement and review loop for this team.
+    if let Some(reason) = stop_reason(&state).await {
+        return finish_team(
+            &state,
+            &path,
+            Outcome::Frozen {
+                reason: format!("run stopped: {reason}"),
+            },
+            &oc,
+        )
+        .await;
+    }
     let implementer_session = oc
         .new_session(AgentRole::Implementer, team_ws.worktree())
         .await
@@ -648,10 +689,38 @@ async fn run_team_inner(
     let checks_log_dir = run_dir.join("logs").join(format!("team-{team_id}"));
     let mut feedback = String::new();
     let mut past: Vec<Finding> = Vec::new();
+    let mut previous_feedback: Option<String> = None;
+    let mut previous_commit = Some(
+        team_ws
+            .head()
+            .with_context(|| format!("failed to resolve HEAD for team {team_id}"))?,
+    );
+    let mut last_reviewed_commit: Option<String> = None;
+    let mut implementer_escalated = false;
 
     for round in 1..=cfg.limits.max_rounds {
-        if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
-            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+        if let Some(reason) = stop_reason(&state).await {
+            return finish_team(
+                &state,
+                &path,
+                Outcome::Frozen {
+                    reason: format!("run stopped: {reason}"),
+                },
+                &oc,
+            )
+            .await;
+        }
+
+        // Escalate to a stronger implementer model after the configured round.
+        if !implementer_escalated && round >= cfg.limits.escalate_after_round {
+            if let Some(model) = cfg.roles.implementer.escalation_model.as_deref() {
+                oc.switch_model(&implementer_session, model)
+                    .await
+                    .with_context(|| {
+                        format!("failed to switch implementer model for team {team_id}")
+                    })?;
+                implementer_escalated = true;
+            }
         }
 
         update_state(&state, |s| {
@@ -664,10 +733,19 @@ async fn run_team_inner(
 
         let prompt =
             handoff::implement_prompt(&team_task, &plan, &child_summaries, &feedback, &past);
-        let (implemented, usage): (Implemented, Usage) = oc
-            .turn(&implementer_session, &prompt)
-            .await
-            .with_context(|| format!("implementer turn failed for team {team_id} round {round}"))?;
+        let (implemented, usage): (Implemented, Usage) = match team_turn::<Implemented>(
+            &state,
+            &oc,
+            &path,
+            &implementer_session,
+            &prompt,
+            &format!("implementer turn for team {team_id} round {round}"),
+        )
+        .await?
+        {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        };
         update_state(&state, |s| {
             s.record.totals.add(&usage);
             let team = team_mut(&mut s.record, &path);
@@ -681,12 +759,14 @@ async fn run_team_inner(
         let commit = team_ws
             .commit(round)
             .with_context(|| format!("failed to commit team {team_id} round {round}"))?;
+        let made_changes = previous_commit.as_deref() != Some(commit.as_str());
+        previous_commit = Some(commit.clone());
         update_state(&state, |s| {
             team_mut(&mut s.record, &path)
                 .rounds
                 .last_mut()
                 .expect("round exists")
-                .commit = Some(commit);
+                .commit = Some(commit.clone());
             Ok(())
         })
         .await?;
@@ -709,16 +789,35 @@ async fn run_team_inner(
         .await?;
 
         if !checks.passed {
-            feedback = checks.output;
+            if !made_changes {
+                let reason = format!(
+                    "no progress: implementer made no changes in round {round} for sub-team {team_id} and checks still fail"
+                );
+                return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+            }
+            feedback = excerpt(&checks.output, 4000);
             continue;
         }
 
-        if let Some(reason) = stop_or_cost_reason(&state, &cfg).await {
-            return finish_team(&state, &path, Outcome::Frozen { reason }).await;
+        if let Some(reason) = stop_reason(&state).await {
+            return finish_team(
+                &state,
+                &path,
+                Outcome::Frozen {
+                    reason: format!("run stopped: {reason}"),
+                },
+                &oc,
+            )
+            .await;
         }
 
+        let reviewer_escalation = if round >= cfg.limits.escalate_after_round {
+            cfg.roles.reviewer.escalation_model.as_deref()
+        } else {
+            None
+        };
         let reviewer_session = oc
-            .new_session(AgentRole::Reviewer, team_ws.worktree())
+            .new_session_with_model(AgentRole::Reviewer, team_ws.worktree(), reviewer_escalation)
             .await
             .with_context(|| {
                 format!("failed to create reviewer session for team {team_id} round {round}")
@@ -733,14 +832,30 @@ async fn run_team_inner(
         })
         .await?;
 
-        let diff = team_ws
-            .diff_from_base()
-            .with_context(|| format!("failed to compute diff for team {team_id} round {round}"))?;
+        // First review gets the whole team diff; later reviews get only changes
+        // since the previous review (plus the accumulated findings).
+        let diff = match &last_reviewed_commit {
+            Some(previous) => team_ws.diff_range(previous, &commit).with_context(|| {
+                format!("failed to compute incremental diff for team {team_id} round {round}")
+            })?,
+            None => team_ws.diff_from_base().with_context(|| {
+                format!("failed to compute diff for team {team_id} round {round}")
+            })?,
+        };
         let prompt = handoff::review_prompt(&team_task, &plan, &diff, &implemented, &past);
-        let (review, usage): (Review, Usage) = oc
-            .turn(&reviewer_session, &prompt)
-            .await
-            .with_context(|| format!("reviewer turn failed for team {team_id} round {round}"))?;
+        let (review, usage): (Review, Usage) = match team_turn::<Review>(
+            &state,
+            &oc,
+            &path,
+            &reviewer_session,
+            &prompt,
+            &format!("reviewer turn for team {team_id} round {round}"),
+        )
+        .await?
+        {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        };
         update_state(&state, |s| {
             s.record.totals.add(&usage);
             let rr = team_mut(&mut s.record, &path)
@@ -753,19 +868,36 @@ async fn run_team_inner(
         })
         .await?;
 
+        last_reviewed_commit = Some(commit);
+
         if review.is_approved() {
-            return finish_team(&state, &path, Outcome::Approved).await;
+            return finish_team(&state, &path, Outcome::Approved, &oc).await;
         }
 
-        feedback = handoff::render_findings(&review.findings);
-        past.extend(review.findings);
+        if !made_changes {
+            let reason = format!(
+                "no progress: implementer made no changes in round {round} for sub-team {team_id} but reviewer still has blocking findings"
+            );
+            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+        }
+
+        let new_feedback = handoff::render_findings(&review.findings);
+        if previous_feedback.as_deref() == Some(new_feedback.as_str()) {
+            let reason = format!(
+                "no progress: reviewer reported identical findings twice for sub-team {team_id} (round {round})"
+            );
+            return finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await;
+        }
+        previous_feedback = Some(new_feedback.clone());
+        feedback = new_feedback;
+        extend_past(&mut past, review.findings);
     }
 
     let reason = format!(
         "max_rounds ({}) reached without approval for sub-team {team_id}",
         cfg.limits.max_rounds
     );
-    finish_team(&state, &path, Outcome::Frozen { reason }).await
+    finish_team(&state, &path, Outcome::Frozen { reason }, &oc).await
 }
 
 async fn join_team_set(state: &SharedState, set: &mut JoinSet<Result<Outcome>>) -> Result<()> {
@@ -891,7 +1023,12 @@ fn excerpt(text: &str, max_chars: usize) -> String {
     out
 }
 
-async fn finish_team(state: &SharedState, path: &[usize], outcome: Outcome) -> Result<Outcome> {
+async fn finish_team(
+    state: &SharedState,
+    path: &[usize],
+    outcome: Outcome,
+    oc: &Opencode,
+) -> Result<Outcome> {
     let frozen = match &outcome {
         Outcome::Frozen { reason } => Some(reason.clone()),
         Outcome::Approved => None,
@@ -903,6 +1040,14 @@ async fn finish_team(state: &SharedState, path: &[usize], outcome: Outcome) -> R
     .await?;
     if let Some(reason) = frozen {
         request_stop(state, reason).await;
+        // Interrupt siblings' in-flight turns so a freeze stops spending promptly.
+        let active: Vec<String> = {
+            let guard = state.lock().await;
+            guard.active_sessions.iter().cloned().collect()
+        };
+        for session in active {
+            let _ = oc.interrupt(&session).await;
+        }
     }
     Ok(outcome)
 }
@@ -914,18 +1059,74 @@ async fn request_stop(state: &SharedState, reason: String) {
     }
 }
 
-async fn stop_or_cost_reason(state: &SharedState, cfg: &Config) -> Option<String> {
-    let guard = state.lock().await;
-    if let Some(reason) = &guard.stop {
-        return Some(format!("run stopped: {reason}"));
+async fn stop_reason(state: &SharedState) -> Option<String> {
+    state.lock().await.stop.clone()
+}
+
+async fn tracked_turn<T: DeserializeOwned>(
+    state: &SharedState,
+    oc: &Opencode,
+    session: &str,
+    prompt: &str,
+) -> Result<(T, Usage)> {
+    let limiter = { state.lock().await.turn_limiter.clone() };
+    let _permit = limiter
+        .acquire_owned()
+        .await
+        .map_err(|err| anyhow!("turn limiter closed: {err}"))?;
+    if let Some(reason) = stop_reason(state).await {
+        bail!("run stopped before turn: {reason}");
     }
-    if guard.record.totals.cost_usd >= cfg.limits.max_usd {
-        return Some(format!(
-            "max_usd ({:.4}) reached (spent ${:.4})",
-            cfg.limits.max_usd, guard.record.totals.cost_usd
-        ));
+    {
+        let mut guard = state.lock().await;
+        guard.active_sessions.insert(session.to_string());
     }
-    None
+    let result = oc.turn::<T>(session, prompt).await;
+    {
+        let mut guard = state.lock().await;
+        guard.active_sessions.remove(session);
+    }
+    result
+}
+
+/// Run a sub-team turn. If a sibling froze and this in-flight turn was
+/// interrupted, freeze this team cleanly instead of failing the whole run.
+async fn team_turn<T: DeserializeOwned>(
+    state: &SharedState,
+    oc: &Opencode,
+    path: &[usize],
+    session: &str,
+    prompt: &str,
+    what: &str,
+) -> Result<std::result::Result<(T, Usage), Outcome>> {
+    match tracked_turn::<T>(state, oc, session, prompt).await {
+        Ok(value) => Ok(Ok(value)),
+        Err(err) => {
+            let reason = match stop_reason(state).await {
+                Some(reason) => format!("stopped: {reason}"),
+                None => format!("{what} failed: {err:#}"),
+            };
+            let outcome = Outcome::Frozen { reason };
+            let finished = finish_team(state, path, outcome, oc).await?;
+            Ok(Err(finished))
+        }
+    }
+}
+
+fn count_teams(record: &RunRecord) -> usize {
+    fn count(team: &TeamRecord) -> usize {
+        1 + team.children.iter().map(count).sum::<usize>()
+    }
+    record.teams.iter().map(count).sum()
+}
+
+fn extend_past(past: &mut Vec<Finding>, findings: Vec<Finding>) {
+    const MAX_PAST_FINDINGS: usize = 20;
+    past.extend(findings);
+    if past.len() > MAX_PAST_FINDINGS {
+        let drain = past.len() - MAX_PAST_FINDINGS;
+        past.drain(0..drain);
+    }
 }
 
 async fn update_state<F>(state: &SharedState, f: F) -> Result<()>
@@ -996,8 +1197,11 @@ mod tests {
     fn sample_limits() -> Limits {
         Limits {
             max_rounds: 1,
-            max_usd: 1.0,
             max_depth: 2,
+            max_teams: 12,
+            max_parallel_turns: 4,
+            turn_timeout_secs: 900,
+            escalate_after_round: 2,
         }
     }
 
@@ -1118,5 +1322,32 @@ mod tests {
         let md = render_freeze_reports(&reports);
         assert!(md.contains("max_rounds reached"));
         assert!(md.contains("helm-team/run-test/1.1"));
+    }
+
+    #[test]
+    fn counts_all_nested_teams() {
+        let mut root = sample_team("1", 0);
+        root.children.push(sample_team("1.1", 1));
+        root.children[0].children.push(sample_team("1.1.1", 2));
+        let record = sample_run(Path::new("/tmp/r"), vec![root, sample_team("2", 0)]);
+        assert_eq!(count_teams(&record), 4);
+    }
+
+    #[test]
+    fn findings_history_is_capped() {
+        let mut past = Vec::new();
+        for i in 0..25 {
+            extend_past(
+                &mut past,
+                vec![Finding {
+                    file: format!("f{i}.rs"),
+                    problem: "p".into(),
+                    blocking: true,
+                }],
+            );
+        }
+        assert_eq!(past.len(), 20);
+        assert_eq!(past[0].file, "f5.rs");
+        assert_eq!(past[19].file, "f24.rs");
     }
 }

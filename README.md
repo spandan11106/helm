@@ -46,8 +46,11 @@ Create a `helm.toml` in the repository you want Helm to work on (see
 ```toml
 [limits]
 max_rounds = 3
-max_usd = 2.0
 max_depth = 2
+max_teams = 12
+max_parallel_turns = 4
+turn_timeout_secs = 900
+escalate_after_round = 2
 
 [roles.main]
 model = "deepseek/deepseek-v4-pro"
@@ -57,6 +60,7 @@ model = "deepseek/deepseek-v4-pro"
 
 [roles.implementer]
 model = "deepseek/deepseek-flash"
+escalation_model = "deepseek/deepseek-v4-pro"
 
 [roles.reviewer]
 model = "deepseek/deepseek-v4-pro"
@@ -65,7 +69,30 @@ model = "deepseek/deepseek-v4-pro"
 commands = ["cargo build", "cargo test"]
 ```
 
-Models are any `provider/model` listed by `opencode models`.
+Models are any `provider/model` listed by `opencode models`. Each role also
+accepts an optional `steps` limit (OpenCode tool-loop cap); Helm uses
+role-specific defaults when omitted. There is no cost cap — Helm tracks cost so
+you can compare it against a single expensive agent, and uses cheap models,
+loops, limits, and escalation to keep the total down.
+
+Cost-reducing behavior built in:
+
+- per-role OpenCode `steps` caps and tool restrictions (no web, no subagents, no
+  external directories, no `.env` reads, no MCP/plugins)
+- parallel turn concurrency limit (`max_parallel_turns`) and total team limit
+  (`max_teams`)
+- turn timeouts; interrupts in-flight sibling sessions when a team freezes
+- escalated models only from `escalate_after_round` onward (when configured)
+- incremental reviewer diffs after round 1, capped findings history, truncated
+  check feedback, and compact JSON schemas
+- early freeze on no-progress rounds (no file changes, or identical findings)
+- one cheap JSON-repair turn before failing a handoff
+
+Inspect cost by role and team after a run:
+
+```bash
+helm stats <run-id>
+```
 
 Then, from inside that repository:
 

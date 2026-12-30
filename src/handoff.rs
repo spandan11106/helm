@@ -99,7 +99,7 @@ pub fn planner_system_prompt() -> Result<String> {
     Ok(format!(
         r#"You are the planner for a sub-team in an automated multi-model coding system. You receive one task assigned by the main agent (or by a parent team's planner). The team's implementer and reviewer will run a fix/review loop after you finish.
 
-Review the assigned task and, if a user-provided plan document is present, go through the assigned part and add any missing details or gaps without discarding or contradicting the user's plan. Produce a concrete plan: summary, ordered steps, and key decisions.
+Review the assigned task and, if it contains a portion of a user-provided plan, go through that part and add any missing details or gaps without discarding or contradicting the user's plan. Do not expect the whole plan document here; the main agent gives you only your team's slice. Produce a concrete plan: summary, ordered steps, and key decisions.
 
 Decide whether this team should delegate work to sub-sub-teams. Set `use_subteams` to true ONLY when the work splits cleanly into independent pieces and the prompt says delegation levels remain. Then fill `subtasks` with self-contained tasks. Otherwise set `use_subteams` to false and leave `subtasks` empty.
 
@@ -189,20 +189,9 @@ The run has stopped. Summarize what happened and suggest next steps. Reply with 
     )
 }
 
-/// The planner's user prompt for a sub-team.
-pub fn planner_prompt(
-    root_task: &str,
-    team_task: &TeamTask,
-    plan_doc: Option<&str>,
-    depth: u32,
-    max_depth: u32,
-) -> String {
-    let plan_section = match plan_doc {
-        Some(plan) if !plan.trim().is_empty() => format!(
-            "The user supplied the plan document below. Go through this team's part of it, add any missing details or gaps, and preserve its requirements.\n\n```markdown\n{plan}\n```"
-        ),
-        _ => "None. Create a plan from the assigned task.".to_string(),
-    };
+/// The planner's user prompt for a sub-team. Only this team's task slice is
+/// included, not the full user plan document.
+pub fn planner_prompt(root_task: &str, team_task: &TeamTask, depth: u32, max_depth: u32) -> String {
     let remaining = max_depth.saturating_sub(depth);
     format!(
         r#"# Root task
@@ -211,13 +200,11 @@ pub fn planner_prompt(
 
 ## Assigned sub-team task
 
+The main agent has already split the user's task/plan; this is your team's part. If it contains plan details, go through them and fill any gaps without contradicting them.
+
 **{}**
 
 {}
-
-## User-provided plan document
-
-{plan_section}
 
 ## Delegation depth
 
@@ -289,7 +276,7 @@ pub fn review_prompt(
     done: &Implemented,
     past: &[Finding],
 ) -> String {
-    let handoff = serde_json::to_string_pretty(done).unwrap_or_else(|_| "{}".to_string());
+    let handoff = serde_json::to_string(done).unwrap_or_else(|_| "{}".to_string());
     let plan = render_plan(plan);
     let past = render_findings(past);
     format!(
@@ -371,7 +358,8 @@ pub fn render_findings(findings: &[Finding]) -> String {
 
 fn schema_text<T: JsonSchema>() -> Result<String> {
     let schema = schemars::schema_for!(T);
-    Ok(serde_json::to_string_pretty(&schema)?)
+    // Compact JSON keeps the repeated schema tokens in agent prompts smaller.
+    Ok(serde_json::to_string(&schema)?)
 }
 
 /// Parse a JSON value out of model output, tolerating markdown fences and prose.
@@ -596,14 +584,13 @@ mod tests {
         let sys = main_system_prompt().expect("main prompt");
         assert!(sys.contains("MainReport"));
 
-        let planner = planner_prompt("root", &task(), None, 1, 2);
+        let planner = planner_prompt("root", &task(), 1, 2);
         assert!(planner.contains("Fix parser"));
         assert!(planner.contains("Current depth: 1"));
         assert!(planner.contains("Remaining delegation levels: 1"));
 
-        let planner_with_plan = planner_prompt("root", &task(), Some("step one"), 0, 0);
-        assert!(planner_with_plan.contains("step one"));
-        assert!(planner_with_plan.contains("Remaining delegation levels: 0"));
+        let planner_at_leaf = planner_prompt("root", &task(), 0, 0);
+        assert!(planner_at_leaf.contains("Remaining delegation levels: 0"));
 
         let p = implement_prompt(&task(), &plan(), &[], "", &[]);
         assert!(p.contains("# Sub-team task"));
