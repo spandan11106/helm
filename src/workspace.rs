@@ -77,12 +77,7 @@ impl Workspace {
         let repo = repo
             .canonicalize()
             .with_context(|| format!("repo path {} does not exist", repo.display()))?;
-        let root = PathBuf::from(
-            git(&repo, &["rev-parse", "--show-toplevel"])
-                .context("failed to resolve repository root")?
-                .trim(),
-        );
-        let base_commit = git(&root, &["rev-parse", "HEAD"])
+        let base_commit = git(&repo, &["rev-parse", "HEAD"])
             .context("failed to resolve base commit")?
             .trim()
             .to_string();
@@ -93,22 +88,72 @@ impl Workspace {
         let run_dir = run_dir
             .canonicalize()
             .with_context(|| format!("failed to resolve run dir {}", run_dir.display()))?;
-        let worktree = run_dir.join("worktree");
+
+        Self::create_from(&repo, &run_dir.join("worktree"), &branch, &base_commit)
+    }
+
+    /// Create a workspace at an explicit worktree path, branch, and base commit.
+    ///
+    /// - Canonicalizes `repo` (treated as a path inside the target repo) and resolves the
+    ///   git root via `git -C <repo> rev-parse --show-toplevel`.
+    /// - `base_commit` may be any git rev-ish (callers pass a full HEAD hash from the
+    ///   parent worktree).
+    /// - `worktree` and `branch` are caller-chosen; parent directories for `worktree`
+    ///   are created first, and the stored path is made absolute/canonical.
+    /// - Runs `git -C <root> worktree add -b <branch> <worktree> <base_commit>`.
+    pub fn create_from(
+        repo: &Path,
+        worktree: &Path,
+        branch: &str,
+        base_commit: &str,
+    ) -> Result<Self> {
+        let repo = repo
+            .canonicalize()
+            .with_context(|| format!("repo path {} does not exist", repo.display()))?;
+        let root = PathBuf::from(
+            git(&repo, &["rev-parse", "--show-toplevel"])
+                .context("failed to resolve repository root")?
+                .trim(),
+        );
+
+        // Create the worktree's parent directories (if any), then resolve them so
+        // the stored worktree path is absolute even for relative inputs.
+        let parent = worktree.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create worktree parent dir {}", parent.display())
+            })?;
+        }
+        let name = worktree
+            .file_name()
+            .with_context(|| format!("worktree path {} has no file name", worktree.display()))?;
+        let base_dir = match parent {
+            Some(parent) => parent
+                .canonicalize()
+                .with_context(|| format!("failed to resolve worktree dir {}", parent.display()))?,
+            None => std::env::current_dir().context("failed to resolve current directory")?,
+        };
+        let worktree = base_dir.join(name);
+
         // Paths are passed as separate args, so spaces are handled safely.
         let worktree_arg = worktree
             .to_str()
             .with_context(|| format!("worktree path {} is not valid UTF-8", worktree.display()))?;
         git(
             &root,
-            &["worktree", "add", "-b", &branch, worktree_arg, &base_commit],
+            &["worktree", "add", "-b", branch, worktree_arg, base_commit],
         )
         .context("failed to create git worktree")?;
+
+        // Prefer the canonical path now that the worktree exists (best effort).
+        let canonical = worktree.canonicalize();
+        let worktree = canonical.unwrap_or(worktree);
 
         Ok(Self {
             repo: root,
             worktree,
-            base_commit,
-            branch,
+            base_commit: base_commit.to_string(),
+            branch: branch.to_string(),
         })
     }
 
@@ -227,7 +272,37 @@ impl Workspace {
             .with_context(|| format!("failed to diff from base {}", self.base_commit))
     }
 
-    fn head(&self) -> Result<String> {
+    /// Merge `branch` into this workspace's currently checked-out branch with a
+    /// `--no-ff` merge commit authored as `helm`.
+    ///
+    /// On failure (e.g. a conflict) the merge is aborted so the workspace is
+    /// left clean, and the original git error — which carries the merge's
+    /// stdout/stderr — is returned so callers can report the reason.
+    pub fn merge_branch(&self, branch: &str, message: &str) -> Result<()> {
+        let merge = git(
+            &self.worktree,
+            &[
+                "-c",
+                "user.name=helm",
+                "-c",
+                "user.email=helm@localhost",
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                message,
+                branch,
+            ],
+        );
+        if merge.is_err() {
+            // Best-effort cleanup; ignore abort errors (e.g. no merge in progress).
+            let _ = git(&self.worktree, &["merge", "--abort"]);
+        }
+        merge.map(|_| ())
+    }
+
+    /// Full hash of this workspace's current HEAD.
+    pub fn head(&self) -> Result<String> {
         git(&self.worktree, &["rev-parse", "HEAD"])
             .map(|hash| hash.trim().to_string())
             .context("failed to resolve HEAD")
@@ -382,6 +457,122 @@ mod tests {
         // The full output is preserved in the log file.
         let log = fs::read(log_dir.join("checks-round-2.log"))?;
         assert!(log.len() > 16_000);
+        Ok(())
+    }
+
+    /// Fresh repo + parent workspace fixture for merge tests.
+    fn setup_parent(tmp: &Path) -> Result<Workspace> {
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo)?;
+        init_repo(&repo)?;
+        Workspace::create(&repo, "parent", &tmp.join("parent run"))
+    }
+
+    #[test]
+    fn create_from_uses_given_branch_and_worktree() -> Result<()> {
+        let tmp = tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo)?;
+        init_repo(&repo)?;
+        let base = head_of(&repo);
+
+        // Parent dirs don't exist yet; create_from must create them.
+        let worktree = tmp.path().join("nested").join("dir").join("child wt");
+        let ws = Workspace::create_from(&repo, &worktree, "helm/test/1", &base)?;
+
+        assert_eq!(ws.branch(), "helm/test/1");
+        assert_eq!(ws.base_commit(), base);
+        assert!(ws.worktree().is_absolute());
+        assert!(ws.worktree().is_dir());
+        assert_eq!(ws.worktree(), &fs::canonicalize(&worktree)?);
+        let current = git(ws.worktree(), &["rev-parse", "--abbrev-ref", "HEAD"])?
+            .trim()
+            .to_string();
+        assert_eq!(current, "helm/test/1");
+        assert_eq!(head_of(ws.worktree()), base);
+
+        fs::write(ws.worktree().join("new.txt"), "hi\n")?;
+        let hash = ws.commit(1)?;
+        assert_ne!(hash, base);
+        assert_eq!(hash, ws.head()?);
+        assert_eq!(hash.len(), 40, "head() should return a full hash");
+        assert_eq!(hash, head_of(ws.worktree()));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_branch_merges_child_into_parent() -> Result<()> {
+        let tmp = tempdir()?;
+        let parent = setup_parent(tmp.path())?;
+
+        // Parent modifies file A and commits.
+        fs::write(parent.worktree().join("file.txt"), "parent change\n")?;
+        let parent_head = parent.commit(1)?;
+        assert_ne!(parent_head, parent.base_commit());
+
+        // Child branches from the parent's HEAD and adds file B.
+        let child = Workspace::create_from(
+            &parent.repo,
+            &tmp.path().join("children").join("child 1"),
+            "helm/test/1",
+            &parent.head()?,
+        )?;
+        fs::write(child.worktree().join("b.txt"), "child\n")?;
+        let child_head = child.commit(1)?;
+        assert_ne!(child_head, parent_head);
+
+        parent.merge_branch(child.branch(), "helm: merge child")?;
+
+        assert!(
+            parent.worktree().join("b.txt").is_file(),
+            "file B should exist in the parent worktree after the merge"
+        );
+        assert_ne!(
+            parent.head()?,
+            parent_head,
+            "parent HEAD should advance past its pre-merge commit"
+        );
+        // The parent's own edit survives the clean merge.
+        assert_eq!(
+            fs::read_to_string(parent.worktree().join("file.txt"))?,
+            "parent change\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_branch_conflict_aborts_and_preserves_parent() -> Result<()> {
+        let tmp = tempdir()?;
+        let parent = setup_parent(tmp.path())?;
+        // Child branches from the same base as the parent.
+        let child = Workspace::create_from(
+            &parent.repo,
+            &tmp.path().join("child wt"),
+            "helm/test/1",
+            parent.base_commit(),
+        )?;
+
+        // Both sides edit the same file from the same base.
+        fs::write(parent.worktree().join("file.txt"), "parent side\n")?;
+        let parent_head = parent.commit(1)?;
+        fs::write(child.worktree().join("file.txt"), "child side\n")?;
+        child.commit(1)?;
+
+        let err = parent
+            .merge_branch(child.branch(), "helm: merge child")
+            .expect_err("conflicting merge should fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.to_lowercase().contains("conflict"),
+            "error should mention the conflict: {msg}"
+        );
+
+        // The aborted merge leaves the parent untouched.
+        assert_eq!(
+            fs::read_to_string(parent.worktree().join("file.txt"))?,
+            "parent side\n"
+        );
+        assert_eq!(parent.head()?, parent_head, "HEAD must not move on abort");
         Ok(())
     }
 }
