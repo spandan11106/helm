@@ -56,10 +56,10 @@ fast_path_max_files = 5
 fast_path_max_changed_lines = 250
 
 [roles.main]
-model = "deepseek/deepseek-v4-pro"
+model = "deepseek/deepseek-flash"
 
 [roles.planner]
-model = "deepseek/deepseek-v4-pro"
+model = "deepseek/deepseek-flash"
 
 [roles.implementer]
 model = "deepseek/deepseek-flash"
@@ -76,7 +76,10 @@ model = "deepseek/deepseek-flash"
 commands = ["cargo build", "cargo test"]
 ```
 
-Models are any `provider/model` listed by `opencode models`. Each role also
+Models are any `provider/model` listed by `opencode models`. The default
+configuration uses `deepseek/deepseek-flash` for every role, with
+`deepseek/deepseek-v4-pro` as the optional escalation model; change any role's
+model to use a different one. Each role also
 accepts an optional `steps` limit (OpenCode tool-loop cap); Helm uses
 role-specific defaults when omitted. There is no cost cap — Helm tracks cost so
 you can compare it against a single expensive agent, and uses cheap models,
@@ -146,13 +149,15 @@ attempts) and emit `notification.failed` into the audit log when retries fail.
 
 - **Single strong agent:** one `opencode run` session on
   `deepseek/deepseek-v4-pro`.
-- **Helm cheap (fast):** main, planner, implementer, reviewer, and triage on
-  `deepseek/deepseek-flash`; model escalation to `deepseek/deepseek-v4-pro`
-  only after failed rounds; `fast_path = true` by default (single-team runs skip
-  the planner and let the implementer plan inline; reviewer runs only when
-  checks fail or the diff exceeds 5 files / 250 changed lines).
+- **Helm (default):** the default configuration uses
+  `deepseek/deepseek-flash` for main, planner, implementer, reviewer, and triage
+  unless the user changes a role's model; escalation to
+  `deepseek/deepseek-v4-pro` happens only after failed rounds, and
+  `fast_path = true` is on by default (single-team runs skip the planner and let
+  the implementer plan inline; reviewer runs only when checks fail or the diff
+  exceeds 5 files / 250 changed lines).
 
-| Metric | Task 1 — Single strong | Task 1 — Helm cheap (fast) | Task 2 — Single strong | Task 2 — Helm cheap (fast) |
+| Metric | Task 1 — Single strong | Task 1 — Helm (default) | Task 2 — Single strong | Task 2 — Helm (default) |
 |---|---:|---:|---:|---:|
 | Total cost | $0.07854 | **$0.02326** | $0.04823 | **$0.01820** |
 | Wall-clock time | 168.3s | **93.0s** | 94.4s | **78.8s** |
@@ -163,10 +168,11 @@ attempts) and emit `notification.failed` into the audit log when retries fail.
 | README updated | yes | yes | yes | yes |
 | Outcome | approved | approved | approved | approved |
 
-Both Helm runs used the fast path: the planner was skipped, and the reviewer
-still ran because each diff exceeded the fast-path size thresholds. Helm cheap
-(fast) cut Task 1 cost by **70%** and wall time by **45%**, and Task 2 cost by
-**62%** and wall time by **17%** versus the single strong agent.
+Both Helm runs used the default configuration and fast path: the planner was
+skipped, and the reviewer still ran because each diff exceeded the fast-path
+size thresholds. Helm (default) cut Task 1 cost by **70%** and wall time by
+**45%**, and Task 2 cost by **62%** and wall time by **17%** versus the single
+strong agent.
 
 ## Run state
 

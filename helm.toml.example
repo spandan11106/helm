@@ -14,11 +14,11 @@ fast_path_max_files = 5
 fast_path_max_changed_lines = 250
 
 [roles.main]
-model = "deepseek/deepseek-v4-pro"
+model = "deepseek/deepseek-flash"
 # steps = 8
 
 [roles.planner]
-model = "deepseek/deepseek-v4-pro"
+model = "deepseek/deepseek-flash"
 # steps = 12
 
 [roles.implementer]
